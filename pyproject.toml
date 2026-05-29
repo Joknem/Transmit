@@ -1,0 +1,12 @@
+[project]
+name = "transmit"
+version = "0.1.0"
+description = "A cross-platform remote file transfer desktop app."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "PySide6>=6.6,<7",
+]
+
+[tool.uv]
+package = false
