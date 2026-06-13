@@ -27,22 +27,23 @@ Transmit 的目标是从当前命令行文件传输工具，演进为一个跨�
 - 使用 `rsync` 或 `scp` 上传文件或目录。
 - 支持重试、dry-run、目标列表、命令行参数覆盖配置。
 
-这部分逻辑可以作为第一阶段的 CLI 基础能力保留，然后逐步拆分到 `core`、`protocols` 和 `services` 中。
+这部分逻辑已经整理到 `transmit_core/`，作为 CLI 和桌面界面共同复用的 Python 功能核心。
 
 ## 3. 技术路线
 
 ### 3.1 推荐路线
 
-第一阶段采用：
+当前阶段采用：
 
 - 核心语言：Python
-- GUI：PySide6 / Qt
-- 打包：PyInstaller 或 Nuitka
+- 主要 GUI 原型：Electron + React
+- 旧 GUI：PySide6 / Qt，暂时保留在 `legacy_pyqt/` 作为可运行版本和参考
+- 打包：Electron Builder / PyInstaller / Nuitka 组合方案后续验证
 - 密码管理：keyring，后续接入系统钥匙串 / 凭据管理器
 
 ### 3.2 设计原则
 
-- `core`、`protocols`、`services` 不依赖 PySide6。
+- `transmit_core/core`、`transmit_core/protocols`、`transmit_core/services` 不依赖 PySide6 或 Electron。
 - GUI 只负责展示和交互，不直接调用 `ftplib`、`paramiko`、`subprocess` 等底层传输实现。
 - 所有协议都通过统一接口暴露给业务层。
 - 传输任务通过队列统一调度，便于暂停、取消、重试和并发控制。
@@ -57,75 +58,73 @@ transmit/
   pyproject.toml
   uv.lock
 
-  app/
+  transmit_core/
     __init__.py
-    main.py
-    bootstrap.py
+    cli.py
+    core/
+      __init__.py
+      models.py
+      events.py
+      errors.py
+    protocols/
+      __init__.py
+      base.py
+      ssh_client.py
+      sftp_client.py
+      ftp_client.py
+      ftps_client.py
+    services/
+      __init__.py
+      connection_service.py
+      file_service.py
+      transfer_service.py
+      queue_service.py
+      site_service.py
+    storage/
+      __init__.py
+      settings_store.py
+      site_store.py
+      history_store.py
+      secret_store.py
+    utils/
+      __init__.py
+      paths.py
+      logging.py
+      platform.py
 
-  core/
-    __init__.py
-    models.py
-    events.py
-    errors.py
+  desktop/
+    package.json
+    electron/
+    src/
 
-  protocols/
-    __init__.py
-    base.py
-    ssh_client.py
-    sftp_client.py
-    ftp_client.py
-    ftps_client.py
-
-  services/
-    __init__.py
-    connection_service.py
-    file_service.py
-    transfer_service.py
-    queue_service.py
-    site_service.py
-
-  storage/
-    __init__.py
-    settings_store.py
-    site_store.py
-    history_store.py
-    secret_store.py
-
-  gui/
-    __init__.py
-    main_window.py
-    widgets/
-    dialogs/
-    viewmodels/
-
-  utils/
-    __init__.py
-    paths.py
-    logging.py
-    platform.py
+  legacy_pyqt/
+    app/
+    gui/
 
   docs/
   tests/
 ```
 
-目前已经创建基础目录和包标记文件，并使用 `uv` 管理依赖。具体模块文件会在实际拆分代码时逐步补齐。
+目前 Python 功能核心已经整理到 `transmit_core/`，Electron 原型放在 `desktop/`，旧 PySide6 GUI 暂存于 `legacy_pyqt/`。
 
 ## 5. 模块职责
 
-### 5.1 `app`
+### 5.1 启动层
 
 应用启动层。
 
 职责：
 
 - 初始化日志、配置、主题和依赖。
-- 启动 CLI 或 GUI 入口。
+- 启动 CLI、旧 PySide6 GUI 或 Electron 界面。
 - 处理应用级异常。
 
 规划文件：
 
-- `app/main.py`：未来 GUI 应用入口。
-- `app/bootstrap.py`：初始化依赖、路径、日志和配置。
+- `main.py`：根入口，负责命令分发。
+- `transmit_core/cli.py`：CLI 上传和目标列表逻辑。
+- `desktop/electron/main.ts`：Electron 应用入口。
+- `legacy_pyqt/app/main.py`：旧 PySide6 GUI 入口。
 
 ### 5.2 `core`
 
@@ -243,23 +242,25 @@ class RemoteClient:
 
 ```text
 用户在 GUI 中选择本地文件并点击上传
-  -> gui/viewmodels 创建上传请求
-  -> services/queue_service 添加 TransferTask
-  -> services/transfer_service 执行任务
-  -> protocols/*_client 调用具体协议上传
-  -> core/events 发出进度和状态事件
-  -> gui 更新传输队列和进度条
+  -> desktop/src 通过 Electron IPC 发起请求
+  -> transmit_core/cli 或后续本地服务创建上传任务
+  -> transmit_core/services/queue_service 添加 TransferTask
+  -> transmit_core/services/transfer_service 执行任务
+  -> transmit_core/protocols/*_client 调用具体协议上传
+  -> JSON 事件或核心事件返回给 Electron
+  -> desktop/src 更新传输队列和进度条
 ```
 
 典型远程目录浏览流程：
 
 ```text
 用户双击远程目录
-  -> gui 调用 file_service.listdir_remote(path)
-  -> connection_service 提供当前 RemoteClient
-  -> protocols/*_client.listdir(path)
+  -> desktop/src 通过 Electron IPC 请求目录
+  -> transmit_core/services/file_service.listdir_remote(path)
+  -> transmit_core/services/connection_service 提供当前 RemoteClient
+  -> transmit_core/protocols/*_client.listdir(path)
   -> 返回 RemoteFileInfo 列表
-  -> gui 刷新远程文件面板
+  -> desktop/src 刷新远程文件面板
 ```
 
 ## 7. 功能路线图
@@ -269,6 +270,7 @@ class RemoteClient:
 目标：先做出可用的跨平台桌面版本。
 
 - PySide6 主窗口。
+- Electron + React 静态界面原型。
 - 本地文件和目录选择。
 - SSH/rsync/scp 上传能力迁移到服务层。
 - 远程目标配置读取。
@@ -278,7 +280,7 @@ class RemoteClient:
 - 错误提示和日志面板。
 - 统一浅色主题、状态徽标和队列进度条。
 
-当前 MVP 已完成基础版本。项目已使用 `uv` 管理依赖，并安装 `PySide6` 作为桌面 GUI 框架；核心层不依赖 GUI 框架，后续仍可替换或增加其他入口。
+当前 MVP 已完成基础 PySide6 版本，并新增 Electron + React 静态界面原型。项目已使用 `uv` 管理 Python 依赖，核心层不依赖 GUI 框架，后续优先让 Electron 调用 `transmit_core/`。
 
 ### 7.2 1.0 阶段
 
@@ -310,6 +312,7 @@ class RemoteClient:
 
 候选工具：
 
+- Electron Builder：用于 Electron 桌面壳和前端资源。
 - PyInstaller：上手快，适合早期。
 - Nuitka：编译质量更高，但配置成本更高。
 - Briefcase：适合 Python 桌面应用发布，但生态和控制力需要验证。
@@ -329,10 +332,10 @@ class RemoteClient:
 
 ## 9. 开发顺序建议
 
-1. 将 `main.py` 中的配置、目标、命令构建、传输执行拆到 `core` 和 `services`。
-2. 保持现有 CLI 行为不变，先补单元测试。
-3. 新增 PySide6 GUI 壳，调用服务层完成上传。
-4. 增加传输队列和进度事件。
+1. 保持现有 CLI 行为不变，先补单元测试。
+2. 为 `targets` 和 `upload` 增加 JSON 输出，方便 Electron 调用。
+3. Electron 读取真实目标列表，替换静态设备卡片。
+4. Electron 拖拽文件后调用 Python 上传，并消费进度事件。
 5. 增加 SFTP 协议适配器，实现远程目录浏览和下载。
 6. 增加站点管理和安全密码存储。
 7. 做跨平台打包和安装包验证。
@@ -341,7 +344,6 @@ class RemoteClient:
 
 为了控制复杂度，早期暂不做：
 
-- Electron/Tauri 前端。
 - 多云盘协议。
 - 自动同步。
 - 内置编辑器。

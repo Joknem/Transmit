@@ -1,11 +1,50 @@
+# Python environments and package caches
 .venv/
 .uv-cache/
+*.egg-info/
+
+# Python runtime and tooling caches
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-build/
+.coverage
+coverage.xml
+htmlcov/
+
+# Node / Electron dependencies and build output
+node_modules/
 dist/
-*.egg-info/
+dist-electron/
+out/
+release/
+
+# Python build output
+build/
+*.spec
+
+# Local app data, logs, and temporary files
+logs/
+*.log
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Local environment and machine-specific config
+.env
+.env.*
+!.env.example
+*.local
+
+# OS and editor noise
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Do not ignore lock files:
+# - uv.lock
+# - desktop/package-lock.json

@@ -1,157 +1,60 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
+from typing import Sequence
 
-from core.errors import ConfigError, TransferError
-from core.models import Target
-from protocols.ssh_client import DEFAULT_RETRIES, SshTransferClient
-from services.site_service import CONFIG_PATH, load_config, load_targets, resolve_target
+from transmit_core.cli import run_targets, run_upload
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_root_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="transmit",
-        description="Transmit files or directories to another machine through your relay host.",
-    )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("source", nargs="?", help="File path to upload.")
-    group.add_argument("-r", "--recursive", metavar="DIR", help="Directory path to upload.")
-    parser.add_argument(
-        "-t",
-        "--target",
-        help="Target alias from config. Defaults to default_target in config.",
-    )
-    parser.add_argument(
-        "--host",
-        help="Override remote SSH target in user@host form.",
+        description="Transmit desktop app and command-line uploader.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  transmit
+  transmit gui
+  transmit targets
+  transmit upload ./example.txt
+  transmit upload -r ./example-dir --dry-run""",
     )
     parser.add_argument(
-        "-p",
-        "--port",
-        type=int,
-        help="Override remote SSH port.",
-    )
-    parser.add_argument(
-        "--dest",
-        help="Override remote destination directory.",
-    )
-    parser.add_argument(
-        "--tool",
-        choices=("auto", "rsync", "scp"),
-        default="auto",
-        help="Transfer tool to use. Default: auto",
-    )
-    parser.add_argument(
-        "--retries",
-        type=int,
-        default=DEFAULT_RETRIES,
-        help=f"Retry count for the transfer stage. Default: {DEFAULT_RETRIES}",
-    )
-    parser.add_argument(
-        "--list-targets",
-        action="store_true",
-        help="List configured target aliases and exit.",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print underlying commands before execution.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print the command without executing it.",
+        "command",
+        nargs="?",
+        choices=("gui", "upload", "targets"),
+        help="Command to run. Defaults to gui when omitted.",
     )
     return parser
 
 
-def resolve_source(args: argparse.Namespace) -> tuple[Path, bool]:
-    if not args.source and not args.recursive:
-        raise TransferError("Please provide a file path or use -r/--recursive with a directory.")
+def run_gui() -> int:
+    from legacy_pyqt.app.main import main as gui_main
 
-    if args.recursive:
-        path = Path(args.recursive).expanduser().resolve()
-        if not path.exists():
-            raise FileNotFoundError(f"Directory does not exist: {path}")
-        if not path.is_dir():
-            raise NotADirectoryError(f"Expected a directory for -r/--recursive: {path}")
-        return path, True
-
-    path = Path(args.source).expanduser().resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"Path does not exist: {path}")
-    return path, path.is_dir()
+    return gui_main()
 
 
-def print_targets(targets: dict[str, Target], default_target: str) -> None:
-    print(f"Config: {CONFIG_PATH}")
-    for name in sorted(targets):
-        target = targets[name]
-        marker = "*" if name == default_target else " "
-        print(f"{marker} {name:12} {target.host}:{target.port} -> {target.dest}")
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
 
+    if not args:
+        return run_gui()
 
-def main() -> int:
-    parser = build_parser()
-
-    try:
-        config = load_config()
-        targets, default_target = load_targets(config)
-        args = parser.parse_args()
-        if args.list_targets:
-            print_targets(targets, default_target)
-            return 0
-
-        source, is_dir = resolve_source(args)
-        target = resolve_target(
-            targets=targets,
-            default_target=default_target,
-            target_name=args.target,
-            host=args.host,
-            port=args.port,
-            dest=args.dest,
-        )
-        client = SshTransferClient()
-        commands = client.build_commands(source, is_dir, target, args.tool)
-    except (FileNotFoundError, NotADirectoryError, ConfigError, TransferError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-
-    print(f"Source : {source}")
-    print(f"Target : {target.name} ({target.host}:{target.port})")
-    print(f"Dest   : {target.dest}")
-    print(f"Tool   : {commands.tool}")
-    print(f"Resume : {'enabled' if commands.tool == 'rsync' else 'disabled'}")
-
-    try:
-        result = client.transfer(
-            source=source,
-            is_dir=is_dir,
-            target=target,
-            preferred_tool=commands.tool,
-            retries=args.retries,
-            verbose=args.verbose,
-            dry_run=args.dry_run,
-            output_callback=print,
-        )
-    except KeyboardInterrupt:
-        print("\nTransfer cancelled.", file=sys.stderr)
-        return 130
-
-    if result.return_code == 0:
-        if not args.dry_run:
-            print(f"Transfer completed in {result.elapsed_seconds:.1f}s.")
+    command = args[0]
+    if command in {"-h", "--help"}:
+        build_root_parser().print_help()
         return 0
+    if command == "gui":
+        return run_gui()
+    if command == "upload":
+        return run_upload(args[1:])
+    if command == "targets":
+        return run_targets(args[1:])
 
-    print(
-        f"Transfer failed with exit code {result.return_code} after {result.elapsed_seconds:.1f}s.",
-        file=sys.stderr,
-    )
-    return result.return_code
+    # Backward compatibility for the original CLI shape:
+    #   python main.py ./example.txt
+    #   python main.py --list-targets
+    return run_upload(args, prog="transmit")
 
 
 if __name__ == "__main__":

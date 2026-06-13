@@ -8,8 +8,8 @@ import shlex
 from pathlib import Path
 from typing import Optional
 
-from core.errors import ConfigError
-from core.models import Target
+from transmit_core.core.errors import ConfigError
+from transmit_core.core.models import Target
 
 
 DEFAULT_HOST = os.environ.get("TRANSMIT_HOST", "joknem@42.193.117.200")

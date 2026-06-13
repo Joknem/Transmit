@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from core.models import TransferStatus
+from transmit_core.core.models import TransferStatus
 
 
 STATUS_BADGE_STYLE = {

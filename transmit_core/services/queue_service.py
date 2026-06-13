@@ -6,9 +6,9 @@ import queue
 import threading
 from typing import Callable, Optional
 
-from core.models import TransferEvent, TransferStatus, TransferTask
-from protocols.ssh_client import extract_progress_percent
-from services.transfer_service import TransferService
+from transmit_core.core.models import TransferEvent, TransferStatus, TransferTask
+from transmit_core.protocols.ssh_client import extract_progress_percent
+from transmit_core.services.transfer_service import TransferService
 
 
 EventCallback = Callable[[TransferEvent], None]

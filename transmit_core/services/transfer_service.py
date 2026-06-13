@@ -6,9 +6,9 @@ from pathlib import Path
 from threading import Event
 from typing import Callable, Optional
 
-from core.errors import TransferError
-from core.models import Target, TransferResult, TransferTask
-from protocols.ssh_client import DEFAULT_RETRIES, SshTransferClient
+from transmit_core.core.errors import TransferError
+from transmit_core.core.models import Target, TransferResult, TransferTask
+from transmit_core.protocols.ssh_client import DEFAULT_RETRIES, SshTransferClient
 
 OutputCallback = Callable[[str], None]
 

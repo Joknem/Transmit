@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Check,
   FileArchive,
@@ -21,7 +22,6 @@ const devices: Device[] = [
     name: "MacBook Pro",
     detail: "192.168.1.18",
     state: "在线",
-    selected: true,
     icon: Laptop,
     accent: "blue"
   },
@@ -48,6 +48,15 @@ const devices: Device[] = [
     state: "可用",
     icon: HardDrive,
     accent: "indigo"
+  },
+  {
+    id: "server",
+    name: "测试服务器",
+    detail: "192.168.1.100",
+    location: "卧室",
+    state: "在线",
+    icon: HardDrive,
+    accent: "green"
   }
 ];
 
@@ -85,6 +94,7 @@ const transfers: TransferItemData[] = [
 ];
 
 function App() {
+  const [selectedDeviceId, setSelectedDeviceId] = useState("macbook");
   return (
     <main className="app-shell">
       <section className="window">
@@ -123,7 +133,14 @@ function App() {
 
             <div className="device-grid" aria-label="远程目标">
               {devices.map((device) => (
-                <DeviceCard key={device.id} device={device} />
+                <DeviceCard 
+                    key={device.id} 
+                    device={{
+                        ...device,
+                        selected: device.id === selectedDeviceId
+                    }}
+                    onSelect = {() => setSelectedDeviceId(device.id)}
+                    />
               ))}
             </div>
 

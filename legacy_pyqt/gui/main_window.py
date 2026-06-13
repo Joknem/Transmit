@@ -34,10 +34,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.models import Target, TransferEvent, TransferStatus, TransferTask
-from services.queue_service import TransferQueue
-from services.site_service import SiteService
-from gui.theme import APP_STYLESHEET, STATUS_BADGE_STYLE
+from legacy_pyqt.gui.theme import APP_STYLESHEET, STATUS_BADGE_STYLE
+from transmit_core.core.models import Target, TransferEvent, TransferStatus, TransferTask
+from transmit_core.services.queue_service import TransferQueue
+from transmit_core.services.site_service import SiteService
 
 
 STATUS_TEXT = {

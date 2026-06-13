@@ -12,8 +12,8 @@ from shlex import join
 from threading import Event
 from typing import Callable, Optional
 
-from core.errors import TransferError
-from core.models import Target, TransferResult
+from transmit_core.core.errors import TransferError
+from transmit_core.core.models import Target, TransferResult
 
 
 CONNECT_TIMEOUT = 15
