@@ -1,1 +1,0 @@
-"""Remote transfer protocol adapters."""

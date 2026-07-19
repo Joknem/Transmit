@@ -2,43 +2,40 @@
 
 ## Project Structure & Module Organization
 
-This repository is split into a reusable Python core and desktop UI shells.
+This repository currently contains an Electron + React + TypeScript desktop prototype.
 
-- `main.py` is the root command dispatcher for `gui`, `targets`, and `upload`.
-- `transmit_core/` contains Python domain code, CLI helpers, protocol adapters, transfer services, storage, and utilities.
-- `desktop/` contains the Electron + React + TypeScript UI prototype.
-- `legacy_pyqt/` contains the older PySide6 GUI, kept as a working reference.
-- `tests/` is reserved for Python tests. `docs/` is reserved for project notes and design docs.
+- `desktop/` contains the Electron main process, preload bridge, and React UI.
+- `desktop/electron/main.ts` creates the desktop window and owns local system access.
+- `desktop/electron/preload.ts` exposes safe APIs to the renderer through `contextBridge`.
+- `desktop/src/` contains the React renderer code.
+- `docs/` contains project notes and learning records.
+- `tests/` is currently reserved for future tests.
 
-Keep transfer logic out of UI modules. UI code should call CLI/service boundaries instead of invoking `ssh`, `rsync`, or `scp` directly.
+The previous Python core and legacy PySide GUI have been removed. Future backend or transfer logic will be added by the user.
+
+Keep local system access out of React components. UI code should call preload APIs, and preload should forward to Electron main via IPC.
 
 ## Build, Test, and Development Commands
 
-Python setup:
+Install desktop dependencies:
 
 ```bash
-uv sync
-```
-
-Run the legacy PySide6 GUI:
-
-```bash
-uv run python main.py
-```
-
-Run CLI commands:
-
-```bash
-uv run python main.py targets
-uv run python main.py upload README.md --dry-run
+cd desktop
+npm install
 ```
 
 Run the Electron prototype:
 
 ```bash
 cd desktop
-npm install
 npm run dev
+```
+
+Run only the Vite web preview:
+
+```bash
+cd desktop
+npm run dev:web
 ```
 
 Validate the Electron app:
@@ -50,15 +47,26 @@ npm run build
 
 ## Coding Style & Naming Conventions
 
-Python uses 4-space indentation, type hints, dataclasses for simple models, and explicit package imports such as `transmit_core.services.site_service`. Use `snake_case` for functions, modules, and variables; use `PascalCase` for classes.
+React components use `PascalCase` filenames and exports, for example `DeviceCard.tsx`.
 
-React components use `PascalCase` filenames and exports, for example `DeviceCard.tsx`. Keep component-specific types close to the component unless they are shared widely.
+Use 4-space indentation across source files. Keep component-specific types close to the component unless they are shared widely.
+
+For Electron APIs exposed to React:
+
+- Define a small business-level API in `preload.ts`.
+- Declare its TypeScript shape in `desktop/src/vite-env.d.ts`.
+- Handle local file access or process execution in `desktop/electron/main.ts`, not in React components.
 
 ## Testing Guidelines
 
-There is no full Python test suite yet. Add tests under `tests/` using `test_*.py` names. Focus first on config parsing, command construction, queue state transitions, and JSON/event output once added.
+For Electron changes, run:
 
-For Electron changes, run `npm run build`. When UI layout changes, also run `npm run dev` and visually verify the default window.
+```bash
+cd desktop
+npm run build
+```
+
+When UI layout changes, also run `npm run dev` and visually verify the default window.
 
 ## Commit & Pull Request Guidelines
 
@@ -68,7 +76,13 @@ Pull requests should include a short description, commands run, screenshots for 
 
 ## Security & Configuration Tips
 
-Do not commit credentials, private SSH keys, local config files, build output, or temporary test files. Configuration is read from `~/.ssh/config`, `~/.config/transmit/config.json`, and `TRANSMIT_*` environment variables.
+Do not commit credentials, private SSH keys, local config files, build output, or temporary test files.
+
+The current target configuration file is:
+
+```text
+~/.config/transmit/config.json
+```
 
 ## Agent-Specific Instructions
 

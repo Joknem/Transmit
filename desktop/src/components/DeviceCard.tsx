@@ -1,37 +1,120 @@
-import type { LucideIcon } from "lucide-react";
-import { CheckCircle2 } from "lucide-react";
-
-export type Device = {
-  id: string;
-  name: string;
-  detail: string;
-  state: string;
-  location?: string;
-  selected?: boolean;
-  icon: LucideIcon;
-  accent: "blue" | "green" | "teal" | "indigo";
-};
+import { HardDrive, Laptop, Smartphone, UploadCloud } from "lucide-react";
+import type { Device } from "../types";
 
 type DeviceCardProps = {
-  device: Device;
-  onSelect: () => void;
+    device: Device;
+    canReceiveFiles: boolean;
+    isDraggingFiles: boolean;
+    onOpenConfig: () => void;
+    onSendToDevice: () => void;
+    isDragOver: boolean;
+    isDimmed: boolean;
+    onDragEnter: () => void;
+    onDragLeave: () => void;
 };
 
-export function DeviceCard({ device , onSelect}: DeviceCardProps) {
-  const Icon = device.icon;
+export function DeviceCard({
+    device,
+    canReceiveFiles,
+    isDraggingFiles,
+    onOpenConfig,
+    onSendToDevice,
+    isDragOver,
+    isDimmed,
+    onDragEnter,
+    onDragLeave,
+}: DeviceCardProps) {
+    const iconMap = {
+        pc: Laptop,
+        nas: HardDrive,
+        smartphone: Smartphone,
+    };
+    const Icon = isDragOver ? UploadCloud : iconMap[device.type];
+    const stateText = isDragOver
+        ? "释放发送"
+        : isDraggingFiles && canReceiveFiles
+          ? "可接收文件"
+          : device.state;
+    const stateClassName =
+        isDragOver || (isDraggingFiles && canReceiveFiles)
+            ? "available"
+            : device.state === "在线"
+              ? "online"
+              : "offline";
 
-  return (
-    <button className={device.selected ? "device-card selected" : "device-card"} type="button" onClick={onSelect}>
-      {device.selected ? <CheckCircle2 className="selected-check" size={23} /> : null}
-      <span className={`device-icon ${device.accent}`}>
-        <Icon size={33} strokeWidth={1.8} />
-      </span>
-      <strong>{device.name}</strong>
-      <small>{device.location ? `${device.location}·${device.detail}` : device.detail }</small>
-      <span className="device-state">
-        <i className={device.state === "在线" ? "online" : "available"} />
-        {device.state}
-      </span>
-    </button>
-  );
+    return (
+        <article
+            className={[
+                "device-card",
+                !isDraggingFiles ? "is-clickable" : "",
+                isDraggingFiles && canReceiveFiles ? "can-receive-files" : "",
+                isDragOver ? "drag-over" : "",
+                isDimmed ? "drag-dimmed" : "",
+            ]
+                .filter(Boolean)
+                .join(" ")}
+            role="button"
+            tabIndex={isDraggingFiles ? -1 : 0}
+            onClick={() => {
+                if (!isDraggingFiles) {
+                    onOpenConfig();
+                }
+            }}
+            onKeyDown={(event) => {
+                if (isDraggingFiles) {
+                    return;
+                }
+
+                if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onOpenConfig();
+                }
+            }}
+            onDragOver={(event) => {
+                if (canReceiveFiles) {
+                    event.preventDefault();
+                }
+            }}
+            onDrop={(event) => {
+                event.preventDefault();
+                if (canReceiveFiles) {
+                    onSendToDevice();
+                }
+            }}
+            onDragEnter={() => {
+                if (canReceiveFiles) {
+                    onDragEnter();
+                }
+            }}
+            onDragLeave={(event) => {
+                if (!canReceiveFiles) {
+                    return;
+                }
+
+                const nextTarget = event.relatedTarget;
+                if (
+                    nextTarget instanceof Node &&
+                    event.currentTarget.contains(nextTarget)
+                ) {
+                    return;
+                }
+
+                onDragLeave();
+            }}
+        >
+            <span className={`device-icon ${device.accent}`}>
+                <Icon size={33} strokeWidth={1.8} />
+            </span>
+            <strong>{device.name}</strong>
+            <small>
+                {device.location
+                    ? `${device.location}·${device.detail}`
+                    : device.detail}
+            </small>
+            <span className="device-state">
+                <i className={stateClassName} />
+                {stateText}
+            </span>
+        </article>
+    );
 }

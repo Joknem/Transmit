@@ -1,106 +1,69 @@
 # Transmit
 
-Transmit 是一个 Python 远程文件传输工具。当前 MVP 已包含：
+Transmit 是一个基于 Electron + React + TypeScript 的局域网文件传输桌面应用原型。
 
-- 命令行上传入口。
-- PySide6 桌面 GUI 上传入口。
-- Electron + React 桌面界面原型。
-- 自动读取 `~/.ssh/config` 里的 SSH Host。
-- 站点配置读取和覆盖。
-- 本地文件/目录选择。
-- SSH + `rsync` / `scp` 上传。
-- 后台传输队列。
-- 传输日志、状态徽标和队列进度条。
+当前仓库只保留桌面前端和 Electron 主进程代码。旧 Python 核心、旧 PySide GUI 和 Python 项目配置已经移除；后续真实传输能力由用户自行重新接入。
 
-## 环境管理
+## 当前功能
 
-项目使用 `uv` 管理 Python 版本、虚拟环境和依赖。
+- Electron 桌面窗口。
+- React + TypeScript 前端界面。
+- 远程目标卡片渲染。
+- 文件选择区域和文件卡片列表。
+- 拖拽文件到在线目标的交互原型。
+- 传输队列和模拟传输进度。
+- Electron main 读取本机目标配置文件。
 
-项目默认 Python 版本写在 `.python-version` 中，当前为 Python 3.12。
+## 开发命令
 
-安装依赖：
-
-```bash
-uv sync
-```
-
-## 运行旧 PySide6 GUI
-
-```bash
-uv run python main.py
-```
-
-旧 GUI 使用 `PySide6` 实现，代码位于 `legacy_pyqt/`。
-
-## 运行 Electron 原型
-
-```bash
-cd desktop
-npm run dev
-```
-
-如果是第一次拉取项目，需要先安装前端依赖：
+第一次进入前端目录后安装依赖：
 
 ```bash
 cd desktop
 npm install
 ```
 
-当前 Electron 原型是静态界面，代码位于 `desktop/`，还没有接入 Python 传输核心。
-
-## 运行 CLI
-
-查看目标：
+启动 Electron 开发环境：
 
 ```bash
-uv run python main.py targets
+cd desktop
+npm run dev
 ```
 
-上传文件：
+只启动 React/Vite 网页预览：
 
 ```bash
-uv run python main.py upload ./example.txt
+cd desktop
+npm run dev:web
 ```
 
-上传目录：
+验证 Electron 应用构建：
 
 ```bash
-uv run python main.py upload -r ./example-dir
+cd desktop
+npm run build
 ```
-
-只打印命令，不执行上传：
-
-```bash
-uv run python main.py upload ./example.txt --dry-run
-```
-
-为了兼容早期用法，`uv run python main.py --list-targets` 和
-`uv run python main.py ./example.txt` 仍然可用。
 
 ## 项目结构
 
 ```text
-transmit_core/   Python 功能核心：模型、配置、协议、传输服务和 CLI 辅助逻辑
-desktop/         Electron + React 桌面界面原型
-legacy_pyqt/     旧 PySide6 GUI，暂时保留作为可运行版本和参考
-main.py          根入口，负责分发 GUI / targets / upload 命令
-tests/           Python 测试目录
-docs/            文档目录
+desktop/         Electron + React + TypeScript 桌面应用
+docs/            学习记录和项目说明
+tests/           预留测试目录
 ```
 
-## 配置目标
-
-程序会先读取本机 SSH 配置：
+重要入口：
 
 ```text
-~/.ssh/config
+desktop/electron/main.ts       Electron 主进程
+desktop/electron/preload.ts    preload 桥接层
+desktop/src/main.tsx           React 渲染入口
+desktop/src/App.tsx            当前主界面
 ```
 
-普通 `Host` 条目会自动出现在 GUI 的站点下拉框和 CLI 的目标列表中。自动发现时会保留 SSH 别名作为连接目标，因此 `IdentityFile`、`User`、`HostName`、`Ciphers`、`Compression` 等 OpenSSH 配置仍由 `ssh`、`scp`、`rsync` 自己处理。
+## 目标配置
 
-会跳过 `Host *`、`Host *.example.com`、`Host !xxx` 这类通配或排除模式。
-
-默认配置文件路径：
+Electron main 当前直接读取本机配置文件：
 
 ```text
 ~/.config/transmit/config.json
@@ -110,10 +73,15 @@ docs/            文档目录
 
 ```json
 {
-  "default_target": "relay",
+  "default_target": "Transformer",
   "targets": {
-    "relay": {
-      "host": "user@example.com",
+    "Transformer": {
+      "host": "10.17.25.102",
+      "port": 22,
+      "dest": "~/inbox"
+    },
+    "SER8": {
+      "host": "10.17.92.199",
       "port": 22,
       "dest": "~/inbox"
     }
@@ -121,22 +89,19 @@ docs/            文档目录
 }
 ```
 
-`~/.config/transmit/config.json` 中的同名目标会覆盖 `~/.ssh/config` 自动发现的目标。`dest` 是 Transmit 自己使用的远程上传目录，SSH config 中没有这个字段，所以自动发现的目标默认使用 `TRANSMIT_DEST` 或 `~/inbox`。
+当前前端主要使用 `host` 显示目标信息；`port` 和 `dest` 是为后续真实传输能力预留的字段。
 
-如果没有配置文件，程序会使用环境变量或内置默认值：
+## 架构边界
 
-- `TRANSMIT_HOST`
-- `TRANSMIT_PORT`
-- `TRANSMIT_DEST`
+- React 负责界面、状态和用户交互。
+- preload 负责通过 `contextBridge` 暴露安全 API。
+- Electron main 负责读取本机配置和后续调用本机能力。
+- 真实传输能力暂未接入，后续由用户自行实现。
 
-## MVP 范围
+前端组件不要直接执行系统命令。需要本机能力时，优先通过：
 
-当前 MVP 支持上传，不支持下载、远程目录浏览、站点编辑保存、密码管理和 SFTP 图形化浏览。
+```text
+React -> preload -> Electron main
+```
 
-下一阶段优先事项：
-
-1. 增加 SFTP 协议适配器。
-2. 增加远程目录浏览。
-3. 增加下载任务。
-4. 增加站点管理器。
-5. 接入系统安全凭据存储。
+这条边界接入。
