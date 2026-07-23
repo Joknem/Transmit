@@ -6,7 +6,7 @@ Transmit 的目标是做成一个优雅、简洁、适合个人和少数朋友�
 
 当前阶段重点是打磨 Electron + React + TypeScript 桌面端，建立清晰的界面状态、组件边界和 Electron IPC 边界。
 
-真实传输能力已经从当前仓库移除，后续由用户自行接入。
+当前已经接入 SSH/SFTP 字节流发送，能够反馈真实进度和速度，并支持暂停、继续、取消与失败原因展示。
 
 ## 2. 当前状态
 
@@ -17,8 +17,15 @@ Transmit 的目标是做成一个优雅、简洁、适合个人和少数朋友�
 - 远程目标卡片。
 - 文件选择区域。
 - 拖拽文件到目标设备的交互原型。
-- 传输队列和模拟传输进度。
-- Electron main 读取 `~/.config/transmit/config.json`。
+- 传输队列和基础传输状态。
+- Electron main 读取用户数据目录中的版本化 `config.json`。
+- 手动添加、编辑和删除远程目标。
+- 用户主动从 `~/.ssh/config` 一次性导入 OpenSSH 目标。
+- 使用 SSH/SFTP 顺序发送文件，并用远端临时文件避免留下不完整的最终文件。
+- 支持拖入文件夹、确认后递归扫描，并在远端重建原有目录结构。
+- 通过 SFTP 浏览远端目录并下载文件到用户选择的本机目录。
+- 上传和下载都采用临时文件，并在同名冲突时自动保留副本。
+- 设备面板内完成主机指纹确认、密钥选择、连接测试和一次性密码公钥授权。
 
 当前仓库不再包含：
 
@@ -35,7 +42,7 @@ Transmit 的目标是做成一个优雅、简洁、适合个人和少数朋友�
 - 前端：React + TypeScript
 - 构建工具：Vite
 - 图标：lucide-react
-- 配置文件：`~/.config/transmit/config.json`
+- 配置文件：`app.getPath("userData")/config.json`
 
 设计原则：
 
@@ -43,7 +50,7 @@ Transmit 的目标是做成一个优雅、简洁、适合个人和少数朋友�
 - preload 只暴露小而明确的安全 API。
 - Electron main 负责读取本机配置和后续本机能力。
 - React 不直接读取任意本机文件，也不直接执行系统命令。
-- 真实传输层由用户后续自行实现，并通过 Electron main 接入。
+- 真实传输层位于 Electron main，React 只通过 preload IPC 操作任务。
 
 ## 4. 目录结构
 
@@ -108,28 +115,32 @@ window.transmit.sendFiles(...)
 - 创建桌面窗口。
 - 注册 IPC handler。
 - 读取目标配置。
-- 后续接入目标检测、真实传输和本机能力。
+- 负责目标检测、SSH 配置发现、配置写入和本机传输能力。
 
 ### 5.4 配置
 
 目标配置文件：
 
 ```text
-~/.config/transmit/config.json
+app.getPath("userData")/config.json
 ```
 
 示例：
 
 ```json
 {
-  "default_target": "Transformer",
-  "targets": {
-    "Transformer": {
+  "version": 1,
+  "targets": [
+    {
+      "id": "uuid",
+      "name": "Transformer",
+      "type": "pc",
       "host": "10.17.25.102",
       "port": 22,
-      "dest": "~/inbox"
+      "destination": "~/inbox",
+      "source": "manual"
     }
-  }
+  ]
 }
 ```
 
@@ -143,12 +154,12 @@ App.tsx
   -> preload.ts
   -> ipcRenderer.invoke("targets:list")
   -> main.ts
-  -> 读取 ~/.config/transmit/config.json
+  -> 读取用户数据目录中的 config.json
   -> 返回 Device[]
   -> App.tsx setDevices(...)
 ```
 
-后续发送文件：
+发送文件：
 
 ```text
 用户拖拽文件到设备卡片
@@ -156,7 +167,7 @@ App.tsx
   -> window.transmit.sendFiles(...)
   -> preload.ts
   -> Electron main
-  -> 用户自行实现的传输层
+  -> Electron main 建立 SSH/SFTP 字节流
   -> 传输进度事件返回 React
   -> 更新传输队列
 ```
@@ -173,19 +184,21 @@ App.tsx
 - 梳理 `useEffect`、`useRef`、IPC、preload 类型声明。
 - 明确 `sendFiles` 请求结构。
 - 建立 `transfer:update` 进度事件订阅通道。
+- 精简为发送、接收、历史三段式导航。
+- 持久化传输终态，并提供历史列表和清空能力。
+- 接收页支持设备选择、远端目录浏览、本机目录选择和真实下载。
+- 传输队列提升为发送、接收和历史页共享的底部抽屉。
+- 发送支持点击在线设备或拖拽两种方式；历史支持方向和结果筛选。
 
 ### 下一阶段
 
-- 明确真实传输层的实现入口。
-- 将 `simulateFileTransfer(...)` 替换为真实传输函数。
-- 增加错误提示和失败状态。
-- 增加设置页和目标管理能力。
+- 增加目标目录检查和创建能力。
+- 增加加密私钥口令的会话级输入。
+- 为大量任务增加并发数控制。
+- 完善目标来源管理能力。
 
 ### 后续增强
 
-- 真实上传。
-- 下载能力。
-- 历史记录。
 - 传输并发控制。
 - 打包发布。
 - 自动更新。
@@ -196,4 +209,4 @@ App.tsx
 - 不提交私钥、密码或凭据。
 - 不提交临时测试文件。
 - `cd desktop && npm run build` 通过。
-- UI 变更后运行 `npm run dev` 进行视觉检查。
+- UI 变更由 Agent 运行 `npm run build` 做自动验证，不调用浏览器控制技能；实际视觉验收由用户在 Electron 窗口中完成。

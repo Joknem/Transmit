@@ -1,7 +1,28 @@
 /// <reference types="vite/client" />
 import type {
+    AuthorizeSshKeyRequest,
+    BrowseRemoteDirectoryRequest,
+    BrowseRemoteDirectoryResponse,
+    ClearTransferHistoryResponse,
+    CreateTargetRequest,
+    CreateTargetResponse,
+    DeleteTargetRequest,
+    DeleteTargetResponse,
+    DownloadFilesRequest,
+    DownloadFilesResponse,
+    InspectDroppedPathsRequest,
+    InspectDroppedPathsResponse,
+    OpenLocalPathRequest,
+    OpenLocalPathResponse,
+    PickSshIdentityResponse,
+    PickDownloadDirectoryResponse,
     SendFilesRequest,
     SendFilesResponse,
+    SshAuthenticationRequest,
+    SshAuthenticationResponse,
+    TransferControlRequest,
+    TransferControlResponse,
+    TransferHistoryItem,
     TransferProgressEvent,
     UpdateTargetRequest,
     UpdateTargetResponse,
@@ -15,12 +36,50 @@ declare global {
             platform: string;
             listTargets: () => Promise<Device[]>;
             checkTargets: () => Promise<Device[]>;
+            listSshCandidates: () => Promise<Device[]>;
             pickFiles: () => Promise<PickedFile[]>;
             getPathForFile: (file: File) => string;
+            inspectDroppedPaths: (
+                request: InspectDroppedPathsRequest,
+            ) => Promise<InspectDroppedPathsResponse>;
             updateTarget: (
                 request: UpdateTargetRequest,
             ) => Promise<UpdateTargetResponse>;
+            createTarget: (
+                request: CreateTargetRequest,
+            ) => Promise<CreateTargetResponse>;
+            deleteTarget: (
+                request: DeleteTargetRequest,
+            ) => Promise<DeleteTargetResponse>;
+            pickSshIdentity: () => Promise<PickSshIdentityResponse>;
+            testSshAuthentication: (
+                request: SshAuthenticationRequest,
+            ) => Promise<SshAuthenticationResponse>;
+            authorizeSshKey: (
+                request: AuthorizeSshKeyRequest,
+            ) => Promise<SshAuthenticationResponse>;
             sendFiles: (request: SendFilesRequest) => Promise<SendFilesResponse>;
+            browseRemoteDirectory: (
+                request: BrowseRemoteDirectoryRequest,
+            ) => Promise<BrowseRemoteDirectoryResponse>;
+            pickDownloadDirectory: () => Promise<PickDownloadDirectoryResponse>;
+            openLocalPath: (
+                request: OpenLocalPathRequest,
+            ) => Promise<OpenLocalPathResponse>;
+            downloadFiles: (
+                request: DownloadFilesRequest,
+            ) => Promise<DownloadFilesResponse>;
+            pauseTransfer: (
+                request: TransferControlRequest,
+            ) => Promise<TransferControlResponse>;
+            resumeTransfer: (
+                request: TransferControlRequest,
+            ) => Promise<TransferControlResponse>;
+            cancelTransfer: (
+                request: TransferControlRequest,
+            ) => Promise<TransferControlResponse>;
+            listTransferHistory: () => Promise<TransferHistoryItem[]>;
+            clearTransferHistory: () => Promise<ClearTransferHistoryResponse>;
             onTransferUpdate: (
                 callback: (update: TransferProgressEvent) => void,
             ) => () => void;

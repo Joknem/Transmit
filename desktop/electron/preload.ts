@@ -5,9 +5,30 @@ import {
     type IpcRendererEvent,
 } from "electron";
 import type {
+    AuthorizeSshKeyRequest,
+    BrowseRemoteDirectoryRequest,
+    BrowseRemoteDirectoryResponse,
+    ClearTransferHistoryResponse,
+    CreateTargetRequest,
+    CreateTargetResponse,
+    DeleteTargetRequest,
+    DeleteTargetResponse,
+    DownloadFilesRequest,
+    DownloadFilesResponse,
+    InspectDroppedPathsRequest,
+    InspectDroppedPathsResponse,
+    OpenLocalPathRequest,
+    OpenLocalPathResponse,
     PickedFilePayload,
+    PickDownloadDirectoryResponse,
+    PickSshIdentityResponse,
     SendFilesRequest,
     SendFilesResponse,
+    SshAuthenticationRequest,
+    SshAuthenticationResponse,
+    TransferControlRequest,
+    TransferControlResponse,
+    TransferHistoryItem,
     TransferProgressEvent,
     UpdateTargetRequest,
     UpdateTargetResponse,
@@ -18,15 +39,68 @@ contextBridge.exposeInMainWorld("transmit", {
     platform: process.platform,
     listTargets: () => ipcRenderer.invoke("targets:list"),
     checkTargets: () => ipcRenderer.invoke("targets:check"),
+    listSshCandidates: () => ipcRenderer.invoke("targets:ssh-candidates"),
     pickFiles: (): Promise<PickedFilePayload[]> =>
         ipcRenderer.invoke("files:pick"),
     getPathForFile: (file: File) => webUtils.getPathForFile(file),
+    inspectDroppedPaths: (
+        request: InspectDroppedPathsRequest,
+    ): Promise<InspectDroppedPathsResponse> =>
+        ipcRenderer.invoke("files:inspect-dropped", request),
     updateTarget: (
         request: UpdateTargetRequest,
     ): Promise<UpdateTargetResponse> =>
         ipcRenderer.invoke("targets:update", request),
+    createTarget: (
+        request: CreateTargetRequest,
+    ): Promise<CreateTargetResponse> =>
+        ipcRenderer.invoke("targets:create", request),
+    deleteTarget: (
+        request: DeleteTargetRequest,
+    ): Promise<DeleteTargetResponse> =>
+        ipcRenderer.invoke("targets:delete", request),
+    pickSshIdentity: (): Promise<PickSshIdentityResponse> =>
+        ipcRenderer.invoke("ssh-auth:pick-identity"),
+    testSshAuthentication: (
+        request: SshAuthenticationRequest,
+    ): Promise<SshAuthenticationResponse> =>
+        ipcRenderer.invoke("ssh-auth:test", request),
+    authorizeSshKey: (
+        request: AuthorizeSshKeyRequest,
+    ): Promise<SshAuthenticationResponse> =>
+        ipcRenderer.invoke("ssh-auth:authorize", request),
     sendFiles: (request: SendFilesRequest): Promise<SendFilesResponse> =>
         ipcRenderer.invoke("transfer:send", request),
+    browseRemoteDirectory: (
+        request: BrowseRemoteDirectoryRequest,
+    ): Promise<BrowseRemoteDirectoryResponse> =>
+        ipcRenderer.invoke("remote:browse", request),
+    pickDownloadDirectory: (): Promise<PickDownloadDirectoryResponse> =>
+        ipcRenderer.invoke("downloads:pick-directory"),
+    openLocalPath: (
+        request: OpenLocalPathRequest,
+    ): Promise<OpenLocalPathResponse> =>
+        ipcRenderer.invoke("local-path:open", request),
+    downloadFiles: (
+        request: DownloadFilesRequest,
+    ): Promise<DownloadFilesResponse> =>
+        ipcRenderer.invoke("transfer:download", request),
+    pauseTransfer: (
+        request: TransferControlRequest,
+    ): Promise<TransferControlResponse> =>
+        ipcRenderer.invoke("transfer:pause", request),
+    resumeTransfer: (
+        request: TransferControlRequest,
+    ): Promise<TransferControlResponse> =>
+        ipcRenderer.invoke("transfer:resume", request),
+    cancelTransfer: (
+        request: TransferControlRequest,
+    ): Promise<TransferControlResponse> =>
+        ipcRenderer.invoke("transfer:cancel", request),
+    listTransferHistory: (): Promise<TransferHistoryItem[]> =>
+        ipcRenderer.invoke("history:list"),
+    clearTransferHistory: (): Promise<ClearTransferHistoryResponse> =>
+        ipcRenderer.invoke("history:clear"),
     onTransferUpdate: (callback: (update: TransferProgressEvent) => void) => {
         const listener = (
             _event: IpcRendererEvent,

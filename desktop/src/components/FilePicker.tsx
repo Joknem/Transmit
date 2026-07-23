@@ -1,5 +1,5 @@
 import type { PickedFile } from "../types";
-import { X, Plus } from "lucide-react";
+import { Folder, LoaderCircle, X, Plus } from "lucide-react";
 import { UploadCloud } from "lucide-react";
 import {
     File as FileIcon,
@@ -13,23 +13,25 @@ import { useRef, type DragEvent } from "react";
 
 type PickedFileListProps = {
     pickedFiles: PickedFile[];
-    onRemove: (id: string) => void;
+    onRemove: (ids: string[]) => void;
     onOpenFilePicker: () => void;
     onFilesDragStart: () => void;
     onFilesDragEnd: () => void;
 };
 
 type FilePickerAreaProps = {
-    onDropFiles: (files: File[]) => void;
+    onDropFiles: (files: File[]) => void | Promise<void>;
     onOpenFilePicker: () => void;
     pickedFiles: PickedFile[];
-    onRemove: (id: string) => void;
+    onRemove: (ids: string[]) => void;
     onFilesDragStart: () => void;
     onFilesDragEnd: () => void;
+    isInspecting?: boolean;
 };
 
 type DropZoneProps = {
     onOpenFilePicker: () => void;
+    disabled?: boolean;
 };
 
 function createFileDragPreview(fileCount: number) {
@@ -52,13 +54,14 @@ function createFileDragPreview(fileCount: number) {
     return preview;
 }
 
-function DropZone({ onOpenFilePicker }: DropZoneProps) {
+function DropZone({ onOpenFilePicker, disabled }: DropZoneProps) {
     return (
         <div className="drop-zone">
             <button
                 className="drop-icon"
                 type="button"
                 onClick={onOpenFilePicker}
+                disabled={disabled}
             >
                 <UploadCloud size={38} strokeWidth={2.2} />
             </button>
@@ -139,6 +142,27 @@ function PickedFileList({
     if (pickedFiles.length === 0) {
         return null;
     }
+
+    const folderGroups = new Map<
+        string,
+        { id: string; name: string; files: PickedFile[] }
+    >();
+    for (const file of pickedFiles) {
+        if (!file.folderGroupId) {
+            continue;
+        }
+        const group = folderGroups.get(file.folderGroupId);
+        if (group) {
+            group.files.push(file);
+        } else {
+            folderGroups.set(file.folderGroupId, {
+                id: file.folderGroupId,
+                name: file.folderName ?? "文件夹",
+                files: [file],
+            });
+        }
+    }
+
     return (
         <div
             className="file-picker-filled"
@@ -164,7 +188,44 @@ function PickedFileList({
             }}
         >
             <div className="picked-file-list">
-                {pickedFiles.map((file) => (
+                {[...folderGroups.values()].map((group) => {
+                    const totalSize = group.files.reduce(
+                        (total, file) => total + file.size,
+                        0,
+                    );
+                    return (
+                        <div
+                            key={group.id}
+                            className="picked-file-card picked-folder-card"
+                            title={`${group.name} · ${group.files.length} 个文件`}
+                        >
+                            <button
+                                className="picked-file-remove"
+                                type="button"
+                                onClick={() =>
+                                    onRemove(
+                                        group.files.map((file) => file.id),
+                                    )
+                                }
+                                aria-label={`移除文件夹${group.name}`}
+                            >
+                                <X size={12} strokeWidth={2} />
+                            </button>
+                            <span className="picked-file-icon picked-folder-icon">
+                                <Folder size={40} />
+                            </span>
+                            <strong className="picked-file-name">
+                                {group.name}
+                            </strong>
+                            <span className="picked-file-size">
+                                {group.files.length} 个 · {formatSize(totalSize)}
+                            </span>
+                        </div>
+                    );
+                })}
+                {pickedFiles
+                    .filter((file) => !file.folderGroupId)
+                    .map((file) => (
                     <div
                         key={file.id}
                         className="picked-file-card"
@@ -173,7 +234,7 @@ function PickedFileList({
                         <button
                             className="picked-file-remove"
                             type="button"
-                            onClick={() => onRemove(file.id)}
+                            onClick={() => onRemove([file.id])}
                             aria-label={`移除${file.name}`}
                         >
                             <X size={12} strokeWidth={2} />
@@ -188,7 +249,7 @@ function PickedFileList({
                             {formatSize(file.size)}
                         </span>
                     </div>
-                ))}
+                    ))}
                 <button
                     type="button"
                     onClick={onOpenFilePicker}
@@ -208,26 +269,35 @@ export function FilePickerArea({
     onRemove,
     onFilesDragStart,
     onFilesDragEnd,
+    isInspecting = false,
 }: FilePickerAreaProps) {
-    function handleDrop(event: DragEvent) {
+    async function handleDrop(event: DragEvent) {
         const files = Array.from(event.dataTransfer.files);
         event.preventDefault();
-        if (files.length > 0) {
-            onDropFiles(files);
+        if (files.length > 0 && !isInspecting) {
+            await onDropFiles(files);
         }
     }
     return (
         <section
-            className="file-picker-area"
+            className={
+                pickedFiles.length === 0
+                    ? "file-picker-area is-empty"
+                    : "file-picker-area has-files"
+            }
+            aria-busy={isInspecting}
             onDrop={(event) => {
-                handleDrop(event);
+                void handleDrop(event);
             }}
             onDragOver={(event) => {
                 event.preventDefault();
             }}
         >
             {pickedFiles.length === 0 ? (
-                <DropZone onOpenFilePicker={onOpenFilePicker} />
+                <DropZone
+                    onOpenFilePicker={onOpenFilePicker}
+                    disabled={isInspecting}
+                />
             ) : (
                 <PickedFileList
                     pickedFiles={pickedFiles}
@@ -236,6 +306,12 @@ export function FilePickerArea({
                     onFilesDragStart={onFilesDragStart}
                     onFilesDragEnd={onFilesDragEnd}
                 />
+            )}
+            {isInspecting && (
+                <div className="file-picker-scan-status" role="status">
+                    <LoaderCircle size={20} />
+                    <span>正在读取文件夹…</span>
+                </div>
             )}
         </section>
     );

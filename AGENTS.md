@@ -66,7 +66,7 @@ cd desktop
 npm run build
 ```
 
-When UI layout changes, also run `npm run dev` and visually verify the default window.
+When UI layout changes, run `npm run build` for automated verification. Do not invoke browser-control skills or browser automation for visual checks; this project does not provide that environment. Visual acceptance is handled by the user in the Electron window, unless the user explicitly asks for another verification method.
 
 ## Commit & Pull Request Guidelines
 
@@ -78,11 +78,13 @@ Pull requests should include a short description, commands run, screenshots for 
 
 Do not commit credentials, private SSH keys, local config files, build output, or temporary test files.
 
-The current target configuration file is:
+The target configuration is stored under Electron's user data directory:
 
 ```text
-~/.config/transmit/config.json
+app.getPath("userData")/config.json
 ```
+
+The legacy `~/.config/transmit/config.json` path is read only for first-run migration.
 
 ## Agent-Specific Instructions
 

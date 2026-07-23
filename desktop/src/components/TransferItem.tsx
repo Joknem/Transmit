@@ -1,5 +1,12 @@
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, Check, Pause, X } from "lucide-react";
+import {
+    AlertTriangle,
+    Check,
+    FolderOpen,
+    Pause,
+    Play,
+    X,
+} from "lucide-react";
 import type { TransferStatus } from "../../electron/ipc";
 
 export type { TransferStatus };
@@ -20,23 +27,48 @@ export type TransferItemData = {
     targetName: string;
     targetHost: string;
     targetDest?: string;
+    errorMessage?: string;
+    direction: "send" | "receive";
 };
 
 type TransferItemProps = {
     transfer: TransferItemData;
+    onPause: (id: string) => void;
+    onResume: (id: string) => void;
     onCancel: (id: string) => void;
+    onRemove: (id: string) => void;
+    onOpenLocation?: (path: string) => void;
 };
 
-export function TransferItem({ transfer, onCancel }: TransferItemProps) {
+export function TransferItem({
+    transfer,
+    onPause,
+    onResume,
+    onCancel,
+    onRemove,
+    onOpenLocation,
+}: TransferItemProps) {
     const Icon = transfer.icon;
     const isComplete = transfer.status === "complete";
     const isFailed = transfer.status === "failed";
+    const isCanceled = transfer.status === "canceled";
+    const isPaused = transfer.status === "paused";
+    const progressDetail =
+        transfer.status === "waiting" || isComplete
+            ? transfer.speed
+            : `${transfer.progress}% · ${transfer.speed}`;
     const statusText = {
         waiting: "等待中",
         running: "传输中",
+        paused: "已暂停",
         complete: "已完成",
         failed: "失败待处理",
+        canceled: "已取消",
     }[transfer.status];
+    const directionText =
+        transfer.direction === "receive"
+            ? `从 ${transfer.targetName} 接收`
+            : `发送到 ${transfer.targetName}`;
 
     return (
         <article className={`transfer-item ${transfer.status}`}>
@@ -49,8 +81,13 @@ export function TransferItem({ transfer, onCancel }: TransferItemProps) {
                     <strong title={transfer.fileName}>
                         {transfer.fileName}
                     </strong>
-                    <span>
-                        {transfer.size} · 发送到 {transfer.targetName}
+                    <span
+                        className={isFailed ? "file-error-message" : undefined}
+                        title={transfer.errorMessage}
+                    >
+                        {isFailed && transfer.errorMessage
+                            ? transfer.errorMessage
+                            : `${transfer.size} · ${directionText}`}
                     </span>
                 </div>
 
@@ -70,39 +107,74 @@ export function TransferItem({ transfer, onCancel }: TransferItemProps) {
                     {statusText}
                 </span>
                 <span className={`speed ${transfer.status}`}>
-                    {transfer.speed}
+                    {progressDetail}
                 </span>
                 <div className="row-actions">
                     {isComplete ? (
-                        <span className="complete-mark" aria-label="已完成">
-                            <Check size={19} />
-                        </span>
-                    ) : isFailed ? (
                         <>
-                            <span
-                                className="failed-mark"
-                                aria-label="失败待处理"
-                            >
-                                <AlertTriangle size={18} />
+                            {transfer.direction === "receive" &&
+                                transfer.targetDest && (
+                                    <button
+                                        className="round-button"
+                                        type="button"
+                                        aria-label="打开保存位置"
+                                        title="打开保存位置"
+                                        onClick={() =>
+                                            onOpenLocation?.(
+                                                transfer.targetDest as string,
+                                            )
+                                        }
+                                    >
+                                        <FolderOpen size={17} />
+                                    </button>
+                                )}
+                            <span className="complete-mark" aria-label="已完成">
+                                <Check size={19} />
                             </span>
+                        </>
+                    ) : isFailed || isCanceled ? (
+                        <>
+                            {isFailed && (
+                                <span
+                                    className="failed-mark"
+                                    aria-label="失败待处理"
+                                >
+                                    <AlertTriangle size={18} />
+                                </span>
+                            )}
                             <button
                                 className="round-button danger"
                                 type="button"
-                                aria-label="移除失败任务"
-                                onClick={() => onCancel(transfer.id)}
+                                aria-label={
+                                    isFailed ? "移除失败任务" : "移除已取消任务"
+                                }
+                                onClick={() => onRemove(transfer.id)}
                             >
                                 <X size={18} />
                             </button>
                         </>
                     ) : (
                         <>
-                            <button
-                                className="round-button"
-                                type="button"
-                                aria-label="暂停"
-                            >
-                                <Pause size={17} />
-                            </button>
+                            {transfer.status === "running" && (
+                                <button
+                                    className="round-button"
+                                    type="button"
+                                    aria-label="暂停传输"
+                                    onClick={() => onPause(transfer.id)}
+                                >
+                                    <Pause size={17} />
+                                </button>
+                            )}
+                            {isPaused && (
+                                <button
+                                    className="round-button"
+                                    type="button"
+                                    aria-label="继续传输"
+                                    onClick={() => onResume(transfer.id)}
+                                >
+                                    <Play size={17} />
+                                </button>
+                            )}
                             <button
                                 className="round-button danger"
                                 type="button"

@@ -1,7 +1,9 @@
-import { Clock3, Download, Monitor, Send, Settings } from "lucide-react";
+import { Clock3, Download, Send } from "lucide-react";
+
+export type AppSection = "send" | "receive" | "history";
 
 type SidebarItem = {
-    id: string;
+    id: AppSection;
     label: string;
     icon: typeof Send;
 };
@@ -9,16 +11,15 @@ type SidebarItem = {
 const items: SidebarItem[] = [
     { id: "send", label: "发送", icon: Send },
     { id: "receive", label: "接收", icon: Download },
-    { id: "devices", label: "设备", icon: Monitor },
     { id: "history", label: "历史", icon: Clock3 },
-    { id: "settings", label: "设置", icon: Settings },
 ];
 
 type SidebarProps = {
-    active: string;
+    active: AppSection;
+    onSelect: (section: AppSection) => void;
 };
 
-export function Sidebar({ active }: SidebarProps) {
+export function Sidebar({ active, onSelect }: SidebarProps) {
     return (
         <aside className="sidebar" aria-label="主导航">
             <nav>
@@ -33,6 +34,10 @@ export function Sidebar({ active }: SidebarProps) {
                             }
                             key={item.id}
                             type="button"
+                            onClick={() => onSelect(item.id)}
+                            aria-current={
+                                item.id === active ? "page" : undefined
+                            }
                         >
                             <Icon size={23} strokeWidth={2.1} />
                             <span>{item.label}</span>
@@ -40,13 +45,6 @@ export function Sidebar({ active }: SidebarProps) {
                     );
                 })}
             </nav>
-            <div className="sidebar-art">
-                <div className="wave wave-one" />
-                <div className="wave wave-two" />
-                <div className="mini-transfer">
-                    <Send size={17} />
-                </div>
-            </div>
         </aside>
     );
 }

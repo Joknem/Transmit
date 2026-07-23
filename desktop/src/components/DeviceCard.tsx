@@ -34,9 +34,11 @@ export function DeviceCard({
         ? "释放发送"
         : isDraggingFiles && canReceiveFiles
           ? "可接收文件"
+          : canReceiveFiles
+            ? "点击发送"
           : device.state;
     const stateClassName =
-        isDragOver || (isDraggingFiles && canReceiveFiles)
+        isDragOver || canReceiveFiles
             ? "available"
             : device.state === "在线"
               ? "online"
@@ -47,6 +49,7 @@ export function DeviceCard({
             className={[
                 "device-card",
                 !isDraggingFiles ? "is-clickable" : "",
+                !isDraggingFiles && canReceiveFiles ? "ready-to-send" : "",
                 isDraggingFiles && canReceiveFiles ? "can-receive-files" : "",
                 isDragOver ? "drag-over" : "",
                 isDimmed ? "drag-dimmed" : "",
@@ -57,7 +60,11 @@ export function DeviceCard({
             tabIndex={isDraggingFiles ? -1 : 0}
             onClick={() => {
                 if (!isDraggingFiles) {
-                    onOpenConfig();
+                    if (canReceiveFiles) {
+                        onSendToDevice();
+                    } else {
+                        onOpenConfig();
+                    }
                 }
             }}
             onKeyDown={(event) => {
@@ -67,7 +74,11 @@ export function DeviceCard({
 
                 if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    onOpenConfig();
+                    if (canReceiveFiles) {
+                        onSendToDevice();
+                    } else {
+                        onOpenConfig();
+                    }
                 }
             }}
             onDragOver={(event) => {
@@ -102,6 +113,9 @@ export function DeviceCard({
                 onDragLeave();
             }}
         >
+            <span className={`device-source ${device.source}`}>
+                {device.source === "ssh-import" ? "SSH 导入" : "手动"}
+            </span>
             <span className={`device-icon ${device.accent}`}>
                 <Icon size={33} strokeWidth={1.8} />
             </span>
