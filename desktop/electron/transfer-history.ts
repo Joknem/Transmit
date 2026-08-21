@@ -1,4 +1,5 @@
 import { app } from "electron";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { TransferHistoryItem } from "./ipc.js";
@@ -67,8 +68,27 @@ async function readHistoryFile(): Promise<TransferHistoryFile> {
 
 async function writeHistoryFile(history: TransferHistoryFile) {
     const historyPath = getTransferHistoryPath();
-    await fs.mkdir(path.dirname(historyPath), { recursive: true });
-    await fs.writeFile(historyPath, `${JSON.stringify(history, null, 4)}\n`);
+    const directoryPath = path.dirname(historyPath);
+    const temporaryPath = path.join(
+        directoryPath,
+        `.${path.basename(historyPath)}.${process.pid}-${crypto.randomUUID()}.tmp`,
+    );
+    let committed = false;
+
+    await fs.mkdir(directoryPath, { recursive: true });
+    try {
+        await fs.writeFile(
+            temporaryPath,
+            `${JSON.stringify(history, null, 4)}\n`,
+            { encoding: "utf-8", flag: "wx" },
+        );
+        await fs.rename(temporaryPath, historyPath);
+        committed = true;
+    } finally {
+        if (!committed) {
+            await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+        }
+    }
 }
 
 function enqueueMutation(mutation: () => Promise<void>) {

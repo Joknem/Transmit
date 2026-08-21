@@ -14,6 +14,7 @@ import type {
 } from "../../electron/ipc";
 import type { Device } from "../types";
 import { formatSize } from "./FilePicker";
+import { ElizabethEmptyState } from "./YorozuyaDecor";
 
 type ReceivePanelProps = {
     devices: Device[];
@@ -67,17 +68,19 @@ export function ReceivePanel({
     const [isBrowsing, setIsBrowsing] = useState(false);
     const [isStartingDownload, setIsStartingDownload] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [downloadMessage, setDownloadMessage] = useState<{
+        text: string;
+        tone: "info" | "error";
+    } | null>(null);
     const selectedDevice = devices.find(
         (device) => device.id === selectedDeviceId,
     );
-    const selectedFiles = entries.filter(
-        (entry) =>
-            entry.type === "file" && selectedPaths.has(entry.path),
+    const selectedEntries = entries.filter((entry) =>
+        selectedPaths.has(entry.path),
     );
-    const currentFiles = entries.filter((entry) => entry.type === "file");
-    const areAllFilesSelected =
-        currentFiles.length > 0 &&
-        currentFiles.every((entry) => selectedPaths.has(entry.path));
+    const areAllEntriesSelected =
+        entries.length > 0 &&
+        entries.every((entry) => selectedPaths.has(entry.path));
     const breadcrumbs = getRemoteBreadcrumbs(currentPath);
 
     useEffect(() => {
@@ -89,12 +92,14 @@ export function ReceivePanel({
             setCurrentPath(undefined);
             setEntries([]);
             setSelectedPaths(new Set());
+            setDownloadMessage(null);
         }
     }, [devices, selectedDeviceId]);
 
     async function browse(device: Device, remotePath?: string) {
         setIsBrowsing(true);
         setErrorMessage(null);
+        setDownloadMessage(null);
         try {
             const response = await window.transmit?.browseRemoteDirectory({
                 targetId: device.id,
@@ -135,14 +140,8 @@ export function ReceivePanel({
         await browse(device);
     }
 
-    function toggleFile(entry: RemoteDirectoryEntry) {
-        if (entry.type === "directory") {
-            if (selectedDevice) {
-                void browse(selectedDevice, entry.path);
-            }
-            return;
-        }
-
+    function toggleEntry(entry: RemoteDirectoryEntry) {
+        setDownloadMessage(null);
         setSelectedPaths((currentPaths) => {
             const nextPaths = new Set(currentPaths);
             if (nextPaths.has(entry.path)) {
@@ -154,13 +153,24 @@ export function ReceivePanel({
         });
     }
 
-    function toggleAllFiles() {
+    function openEntry(entry: RemoteDirectoryEntry) {
+        if (entry.type === "directory") {
+            if (selectedDevice) {
+                void browse(selectedDevice, entry.path);
+            }
+            return;
+        }
+        toggleEntry(entry);
+    }
+
+    function toggleAllEntries() {
+        setDownloadMessage(null);
         setSelectedPaths((currentPaths) => {
             const nextPaths = new Set(currentPaths);
-            if (areAllFilesSelected) {
-                currentFiles.forEach((entry) => nextPaths.delete(entry.path));
+            if (areAllEntriesSelected) {
+                entries.forEach((entry) => nextPaths.delete(entry.path));
             } else {
-                currentFiles.forEach((entry) => nextPaths.add(entry.path));
+                entries.forEach((entry) => nextPaths.add(entry.path));
             }
             return nextPaths;
         });
@@ -170,43 +180,92 @@ export function ReceivePanel({
         const response = await window.transmit?.pickDownloadDirectory();
         if (response?.path) {
             setLocalDirectory(response.path);
-            setErrorMessage(null);
+            setDownloadMessage(null);
         }
     }
 
     async function startDownload() {
-        if (!selectedDevice || selectedFiles.length === 0) {
+        if (!selectedDevice || selectedEntries.length === 0) {
             return;
         }
         if (!localDirectory) {
-            setErrorMessage("请先选择本机保存位置");
+            setDownloadMessage({
+                text: "请先选择本机保存位置",
+                tone: "error",
+            });
             return;
         }
 
         setIsStartingDownload(true);
-        setErrorMessage(null);
-        const didStart = await onDownload({
-            targetId: selectedDevice.id,
-            targetName: selectedDevice.name,
-            host: selectedDevice.host,
-            port: selectedDevice.port,
-            username: selectedDevice.username,
-            identityFile: selectedDevice.identityFile,
-            hostKeyFingerprint: selectedDevice.hostKeyFingerprint,
-            localDirectory,
-            files: selectedFiles.map((entry) => ({
-                id: crypto.randomUUID(),
-                name: entry.name,
-                size: entry.size,
-                path: entry.path,
-            })),
+        setDownloadMessage({
+            text: "正在整理所选文件与目录",
+            tone: "info",
         });
-        if (didStart) {
+        try {
+            const prepared = await window.transmit?.prepareRemoteDownload({
+                targetId: selectedDevice.id,
+                host: selectedDevice.host,
+                port: selectedDevice.port,
+                username: selectedDevice.username,
+                identityFile: selectedDevice.identityFile,
+                hostKeyFingerprint: selectedDevice.hostKeyFingerprint,
+                paths: selectedEntries.map((entry) => entry.path),
+            });
+            if (!prepared?.ok) {
+                setDownloadMessage({
+                    text: prepared?.message ?? "无法整理远端项目",
+                    tone: "error",
+                });
+                return;
+            }
+
+            const didStart = await onDownload({
+                targetId: selectedDevice.id,
+                targetName: selectedDevice.name,
+                host: selectedDevice.host,
+                port: selectedDevice.port,
+                username: selectedDevice.username,
+                identityFile: selectedDevice.identityFile,
+                hostKeyFingerprint: selectedDevice.hostKeyFingerprint,
+                localDirectory,
+                files: prepared.files,
+                directories: prepared.directories,
+            });
+            if (!didStart) {
+                setDownloadMessage({
+                    text: "无法启动下载任务",
+                    tone: "error",
+                });
+                return;
+            }
+
             setSelectedPaths(new Set());
-        } else {
-            setErrorMessage("无法启动下载任务");
+            const folderCount = prepared.folders.length;
+            const fileCount = prepared.files.length;
+            const skippedText =
+                prepared.skippedCount > 0
+                    ? `，跳过 ${prepared.skippedCount} 项`
+                    : "";
+            setDownloadMessage({
+                text:
+                    fileCount === 0
+                        ? `已开始创建 ${folderCount} 个空文件夹${skippedText}`
+                        : `已加入 ${fileCount} 个文件${
+                              folderCount > 0
+                                  ? `（${folderCount} 个文件夹）`
+                                  : ""
+                          }${skippedText}`,
+                tone: "info",
+            });
+        } catch (error) {
+            console.log("准备远端下载失败", error);
+            setDownloadMessage({
+                text: "无法整理远端项目",
+                tone: "error",
+            });
+        } finally {
+            setIsStartingDownload(false);
         }
-        setIsStartingDownload(false);
     }
 
     return (
@@ -214,7 +273,7 @@ export function ReceivePanel({
             <div className="content-header receive-header">
                 <div>
                     <p className="eyebrow">接收</p>
-                    <h1>从设备下载</h1>
+                    <h1 className="page-title">从设备下载</h1>
                 </div>
             </div>
 
@@ -337,8 +396,10 @@ export function ReceivePanel({
                         )}
                         {!isBrowsing && !errorMessage && !selectedDevice && (
                             <div className="remote-files-empty">
-                                <FolderOpen size={28} />
-                                选择设备后浏览远端文件
+                                <ElizabethEmptyState
+                                    title="选择设备后浏览远端文件"
+                                    detail="选好委托对象，再看看有什么能带走"
+                                />
                             </div>
                         )}
                         {!isBrowsing &&
@@ -346,7 +407,10 @@ export function ReceivePanel({
                             selectedDevice &&
                             entries.length === 0 && (
                                 <div className="remote-files-empty">
-                                    当前目录为空
+                                    <ElizabethEmptyState
+                                        title="当前目录为空"
+                                        detail="伊丽莎白也没有找到文件"
+                                    />
                                 </div>
                             )}
                         {!isBrowsing && entries.length > 0 && (
@@ -354,17 +418,17 @@ export function ReceivePanel({
                                 <div className="remote-file-head">
                                     <button
                                         type="button"
-                                        onClick={toggleAllFiles}
-                                        disabled={currentFiles.length === 0}
+                                        onClick={toggleAllEntries}
+                                        disabled={entries.length === 0}
                                     >
                                         <i
                                             className={
-                                                areAllFilesSelected
+                                                areAllEntriesSelected
                                                     ? "file-check checked"
                                                     : "file-check"
                                             }
                                         />
-                                        {areAllFilesSelected ? "取消全选" : "全选文件"}
+                                        {areAllEntriesSelected ? "取消全选" : "全选项目"}
                                     </button>
                                     <span>大小</span>
                                     <span>修改时间</span>
@@ -376,18 +440,25 @@ export function ReceivePanel({
                                     const EntryIcon =
                                         entry.type === "directory" ? Folder : File;
                                     return (
-                                        <button
+                                        <div
                                             className={
                                                 isSelected
                                                     ? "remote-file-row selected"
                                                     : "remote-file-row"
                                             }
-                                            type="button"
                                             key={entry.path}
-                                            onClick={() => toggleFile(entry)}
                                         >
                                             <span className="remote-file-name">
-                                                {entry.type === "file" ? (
+                                                <button
+                                                    className="remote-entry-check"
+                                                    type="button"
+                                                    aria-label={
+                                                        isSelected
+                                                            ? `取消选择 ${entry.name}`
+                                                            : `选择 ${entry.name}`
+                                                    }
+                                                    onClick={() => toggleEntry(entry)}
+                                                >
                                                     <i
                                                         className={
                                                             isSelected
@@ -395,15 +466,20 @@ export function ReceivePanel({
                                                                 : "file-check"
                                                         }
                                                     />
-                                                ) : (
-                                                    <EntryIcon size={18} />
-                                                )}
-                                                {entry.type === "file" && (
+                                                </button>
+                                                <button
+                                                    className="remote-entry-open"
+                                                    type="button"
+                                                    title={
+                                                        entry.type === "directory"
+                                                            ? `打开 ${entry.name}`
+                                                            : entry.name
+                                                    }
+                                                    onClick={() => openEntry(entry)}
+                                                >
                                                     <EntryIcon size={17} />
-                                                )}
-                                                <strong title={entry.name}>
-                                                    {entry.name}
-                                                </strong>
+                                                    <strong>{entry.name}</strong>
+                                                </button>
                                             </span>
                                             <span>
                                                 {entry.type === "directory"
@@ -411,7 +487,7 @@ export function ReceivePanel({
                                                     : formatSize(entry.size)}
                                             </span>
                                             <span>{formatRemoteTime(entry.modifiedAt)}</span>
-                                        </button>
+                                        </div>
                                     );
                                 })}
                             </>
@@ -429,14 +505,19 @@ export function ReceivePanel({
                                 {localDirectory || "选择本机保存位置"}
                             </span>
                         </button>
-                        <span className="download-conflict-hint">
-                            同名文件自动保留副本
+                        <span
+                            className={`download-conflict-hint ${
+                                downloadMessage?.tone ?? ""
+                            }`}
+                            title={downloadMessage?.text}
+                        >
+                            {downloadMessage?.text ?? "同名文件与文件夹自动保留副本"}
                         </span>
                         <button
                             className="start-download-button"
                             type="button"
                             disabled={
-                                selectedFiles.length === 0 ||
+                                selectedEntries.length === 0 ||
                                 !localDirectory ||
                                 isStartingDownload
                             }
@@ -445,7 +526,7 @@ export function ReceivePanel({
                             <Download size={17} />
                             {isStartingDownload
                                 ? "正在开始"
-                                : `下载${selectedFiles.length > 0 ? ` ${selectedFiles.length}` : ""}`}
+                                : `下载${selectedEntries.length > 0 ? ` ${selectedEntries.length} 项` : ""}`}
                         </button>
                     </div>
                 </section>

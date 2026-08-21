@@ -1,4 +1,5 @@
 import { createReadStream, createWriteStream } from "node:fs";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,8 +14,12 @@ import { Client, type ConnectConfig, type SFTPWrapper } from "ssh2";
 import type {
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
+    DownloadDirectoryPayload,
     DownloadFilesRequest,
     DownloadFilesResponse,
+    PrepareRemoteDownloadRequest,
+    PrepareRemoteDownloadResponse,
+    RemoteDirectoryEntry,
     SendFilesRequest,
     SendFilesResponse,
     TransferControlResponse,
@@ -22,7 +27,17 @@ import type {
     TransferProgressEvent,
     TransferStatus,
 } from "./ipc.js";
+import {
+    expandRemoteDownloadRoots,
+    RemoteDownloadLimitError,
+    RemoteDownloadRootError,
+} from "./remote-tree.js";
 import { fingerprintHostKey } from "./ssh-auth.js";
+import {
+    assertPathWithinBase,
+    parseTransferRelativePath,
+    sanitizeLocalPathSegment,
+} from "./transfer-paths.js";
 
 type EmitTransferUpdate = (update: TransferProgressEvent) => void;
 
@@ -311,7 +326,11 @@ function getRemoteHome(sftp: SFTPWrapper) {
     });
 }
 
-function readRemoteDirectory(sftp: SFTPWrapper, remotePath: string) {
+function readRemoteDirectory(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    onSkippedEntry?: () => void,
+) {
     return new Promise<BrowseRemoteDirectoryResponse["entries"]>(
         (resolve, reject) => {
             sftp.readdir(remotePath, (error, entries) => {
@@ -322,11 +341,22 @@ function readRemoteDirectory(sftp: SFTPWrapper, remotePath: string) {
 
                 resolve(
                     entries
-                        .filter(
-                            (entry) =>
-                                entry.filename !== "." &&
-                                entry.filename !== "..",
-                        )
+                        .filter((entry) => {
+                            if (
+                                entry.filename === "." ||
+                                entry.filename === ".."
+                            ) {
+                                return false;
+                            }
+                            if (
+                                entry.attrs.isDirectory() ||
+                                entry.attrs.isFile()
+                            ) {
+                                return true;
+                            }
+                            onSkippedEntry?.();
+                            return false;
+                        })
                         .map((entry) => ({
                             name: entry.filename,
                             path: path.posix.join(remotePath, entry.filename),
@@ -364,6 +394,20 @@ function getRemoteAttributes(sftp: SFTPWrapper, remotePath: string) {
     return new Promise<Parameters<Parameters<SFTPWrapper["stat"]>[1]>[1]>(
         (resolve, reject) => {
             sftp.stat(remotePath, (error, attributes) => {
+                if (error) {
+                    reject(error);
+                    return;
+                }
+                resolve(attributes);
+            });
+        },
+    );
+}
+
+function getRemoteLinkAttributes(sftp: SFTPWrapper, remotePath: string) {
+    return new Promise<Parameters<Parameters<SFTPWrapper["lstat"]>[1]>[1]>(
+        (resolve, reject) => {
+            sftp.lstat(remotePath, (error, attributes) => {
                 if (error) {
                     reject(error);
                     return;
@@ -648,10 +692,7 @@ async function createAvailableLocalPath(
     localDirectory: string,
     fileName: string,
 ) {
-    const safeName = path
-        .basename(fileName)
-        .replaceAll(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
-        .replaceAll(/[. ]+$/g, "") || "未命名文件";
+    const safeName = sanitizeLocalPathSegment(path.basename(fileName));
     const extension = path.extname(safeName);
     const baseName = path.basename(safeName, extension);
     let candidate = path.join(localDirectory, safeName);
@@ -665,13 +706,150 @@ async function createAvailableLocalPath(
         copyIndex += 1;
     }
 
+    assertPathWithinBase(localDirectory, candidate);
     return candidate;
+}
+
+async function createAvailableLocalDirectory(
+    parentDirectory: string,
+    directoryName: string,
+) {
+    const safeName = sanitizeLocalPathSegment(directoryName);
+    let candidate = path.join(parentDirectory, safeName);
+    let copyIndex = 1;
+
+    while (true) {
+        assertPathWithinBase(parentDirectory, candidate);
+        try {
+            await fs.mkdir(candidate, { recursive: false });
+            return candidate;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+                throw error;
+            }
+        }
+
+        candidate = path.join(
+            parentDirectory,
+            `${safeName} (${copyIndex})`,
+        );
+        copyIndex += 1;
+    }
+}
+
+type DownloadDirectoryLayout = Map<string, Map<string, string>>;
+
+async function createDownloadDirectoryLayout(
+    localDirectory: string,
+    directories: DownloadDirectoryPayload[],
+): Promise<DownloadDirectoryLayout> {
+    if (!path.isAbsolute(localDirectory)) {
+        throw new Error("本机保存位置无效");
+    }
+
+    const groupedDirectories = new Map<string, DownloadDirectoryPayload[]>();
+    directories.forEach((directory) => {
+        parseTransferRelativePath(directory.relativePath);
+        const current = groupedDirectories.get(directory.folderGroupId) ?? [];
+        if (
+            !current.some(
+                (item) => item.relativePath === directory.relativePath,
+            )
+        ) {
+            current.push(directory);
+            groupedDirectories.set(directory.folderGroupId, current);
+        }
+    });
+
+    const layout: DownloadDirectoryLayout = new Map();
+    for (const [folderGroupId, groupDirectories] of groupedDirectories) {
+        groupDirectories.sort(
+            (left, right) =>
+                parseTransferRelativePath(left.relativePath).length -
+                parseTransferRelativePath(right.relativePath).length,
+        );
+        const rootDirectory = groupDirectories.find(
+            (directory) =>
+                parseTransferRelativePath(directory.relativePath).length === 1,
+        );
+        if (!rootDirectory) {
+            throw new Error("下载文件夹缺少根目录信息");
+        }
+
+        const rootSegments = parseTransferRelativePath(
+            rootDirectory.relativePath,
+        );
+        const rootLocalPath = await createAvailableLocalDirectory(
+            localDirectory,
+            rootSegments[0],
+        );
+        const groupLayout = new Map<string, string>([
+            [rootDirectory.relativePath, rootLocalPath],
+        ]);
+
+        for (const directory of groupDirectories) {
+            if (directory.relativePath === rootDirectory.relativePath) {
+                continue;
+            }
+            const segments = parseTransferRelativePath(
+                directory.relativePath,
+            );
+            const parentRelativePath = segments.slice(0, -1).join("/");
+            const parentLocalPath = groupLayout.get(parentRelativePath);
+            if (!parentLocalPath) {
+                throw new Error(
+                    `下载文件夹结构不完整：${directory.relativePath}`,
+                );
+            }
+            const localPath = await createAvailableLocalDirectory(
+                parentLocalPath,
+                segments[segments.length - 1],
+            );
+            assertPathWithinBase(rootLocalPath, localPath);
+            groupLayout.set(directory.relativePath, localPath);
+        }
+
+        layout.set(folderGroupId, groupLayout);
+    }
+
+    return layout;
+}
+
+async function resolveDownloadLocalPath(
+    localDirectory: string,
+    control: TransferControl,
+    directoryLayout: DownloadDirectoryLayout,
+) {
+    if (!control.file.folderGroupId) {
+        return createAvailableLocalPath(localDirectory, control.file.name);
+    }
+    if (!control.file.relativePath) {
+        throw new Error("下载文件缺少相对路径");
+    }
+
+    const segments = parseTransferRelativePath(control.file.relativePath);
+    const parentRelativePath = segments.slice(0, -1).join("/");
+    const groupLayout = directoryLayout.get(control.file.folderGroupId);
+    const parentLocalPath = groupLayout?.get(parentRelativePath);
+    if (!parentLocalPath) {
+        throw new Error(
+            `下载文件夹结构不完整：${control.file.relativePath}`,
+        );
+    }
+
+    const localPath = await createAvailableLocalPath(
+        parentLocalPath,
+        segments[segments.length - 1],
+    );
+    assertPathWithinBase(localDirectory, localPath);
+    return localPath;
 }
 
 async function downloadOneFile(
     sftp: SFTPWrapper,
     localDirectory: string,
     control: TransferControl,
+    directoryLayout: DownloadDirectoryLayout,
 ) {
     await waitUntilTransferCanStart(control);
     control.resumeWaiting = undefined;
@@ -680,13 +858,14 @@ async function downloadOneFile(
         return;
     }
 
-    const localPath = await createAvailableLocalPath(
+    const localPath = await resolveDownloadLocalPath(
         localDirectory,
-        control.file.name,
+        control,
+        directoryLayout,
     );
     const temporaryName = path.basename(localPath);
     const temporaryPath = path.join(
-        localDirectory,
+        path.dirname(localPath),
         `.${temporaryName}.transmit-${control.file.id.replaceAll(/[^a-zA-Z0-9-]/g, "")}.part`,
     );
     const remoteStream = sftp.createReadStream(control.file.path);
@@ -856,12 +1035,131 @@ export async function browseRemoteDirectory(
     }
 }
 
+export async function prepareRemoteDownload(
+    request: PrepareRemoteDownloadRequest,
+): Promise<PrepareRemoteDownloadResponse> {
+    if (request.paths.length === 0) {
+        return {
+            ok: false,
+            files: [],
+            directories: [],
+            folders: [],
+            skippedCount: 0,
+            message: "请选择要下载的远端项目",
+        };
+    }
+
+    const batch: TransferBatch = { controls: [] };
+    let client: Client | undefined;
+
+    try {
+        const connectConfigs = await createConnectConfigs(request);
+        client = await connectSshWithFallback(connectConfigs, batch);
+        const sftp = await openSftp(client);
+        const roots: RemoteDirectoryEntry[] = [];
+        const seenPaths = new Set<string>();
+        let skippedCount = 0;
+
+        for (const requestedPath of request.paths) {
+            if (
+                !requestedPath ||
+                !path.posix.isAbsolute(requestedPath) ||
+                requestedPath.includes("\0")
+            ) {
+                throw new RemoteDownloadRootError("远端路径无效");
+            }
+
+            const remotePath = path.posix.normalize(requestedPath);
+            if (seenPaths.has(remotePath)) {
+                continue;
+            }
+            seenPaths.add(remotePath);
+
+            const attributes = await getRemoteLinkAttributes(sftp, remotePath);
+            if (attributes.isSymbolicLink()) {
+                skippedCount += 1;
+                continue;
+            }
+            if (!attributes.isFile() && !attributes.isDirectory()) {
+                skippedCount += 1;
+                continue;
+            }
+
+            roots.push({
+                name: path.posix.basename(remotePath) || "未命名项目",
+                path: remotePath,
+                type: attributes.isDirectory() ? "directory" : "file",
+                size: attributes.size,
+                ...(attributes.mtime
+                    ? {
+                          modifiedAt: new Date(
+                              attributes.mtime * 1000,
+                          ).toISOString(),
+                      }
+                    : {}),
+            });
+        }
+
+        const expanded = await expandRemoteDownloadRoots({
+            roots,
+            readDirectory: (remotePath) =>
+                readRemoteDirectory(sftp, remotePath, () => {
+                    skippedCount += 1;
+                }),
+            createId: () => crypto.randomUUID(),
+        });
+
+        if (
+            expanded.files.length === 0 &&
+            expanded.directories.length === 0
+        ) {
+            return {
+                ok: false,
+                files: [],
+                directories: [],
+                folders: [],
+                skippedCount:
+                    skippedCount + expanded.skippedPaths.length,
+                message: "所选项目中没有可下载的文件或文件夹",
+            };
+        }
+
+        return {
+            ok: true,
+            files: expanded.files,
+            directories: expanded.directories,
+            folders: expanded.folders,
+            skippedCount: skippedCount + expanded.skippedPaths.length,
+        };
+    } catch (error) {
+        const message =
+            error instanceof RemoteDownloadLimitError ||
+            error instanceof RemoteDownloadRootError
+                ? error.message
+                : getErrorMessage(error);
+        return {
+            ok: false,
+            files: [],
+            directories: [],
+            folders: [],
+            skippedCount: 0,
+            message,
+        };
+    } finally {
+        client?.end();
+    }
+}
+
 export async function downloadFilesWithSftp(
     request: DownloadFilesRequest,
     emitUpdate: EmitTransferUpdate,
 ): Promise<DownloadFilesResponse> {
-    if (request.files.length === 0) {
-        return { ok: false, taskIds: [], message: "没有可下载的文件" };
+    if (request.files.length === 0 && !request.directories?.length) {
+        return {
+            ok: false,
+            taskIds: [],
+            message: "没有可下载的文件或文件夹",
+        };
     }
     if (!request.localDirectory.trim()) {
         return { ok: false, taskIds: [], message: "请选择本机保存位置" };
@@ -898,16 +1196,21 @@ export async function downloadFilesWithSftp(
 
     let client: Client | undefined;
     const failedFiles: string[] = [];
+    let operationError: string | undefined;
 
     try {
         await fs.mkdir(request.localDirectory, { recursive: true });
-        const connectConfigs = await createConnectConfigs(request);
-        if (!controls.every(isCanceled)) {
+        const directoryLayout = await createDownloadDirectoryLayout(
+            request.localDirectory,
+            request.directories ?? [],
+        );
+        if (controls.length > 0 && !controls.every(isCanceled)) {
+            const connectConfigs = await createConnectConfigs(request);
             client = await connectSshWithFallback(connectConfigs, batch);
             const sftp = await openSftp(client);
 
             for (const control of controls) {
-                if (control.status === "canceled") {
+                if (isCanceled(control)) {
                     continue;
                 }
 
@@ -916,15 +1219,29 @@ export async function downloadFilesWithSftp(
                         sftp,
                         request.localDirectory,
                         control,
+                        directoryLayout,
                     );
                 } catch (error) {
-                    console.log("[download failed]", control.file.name, error);
-                    failedFiles.push(control.file.name);
+                    const displayName =
+                        control.file.relativePath ?? control.file.name;
+                    console.log("[download failed]", displayName, error);
+                    failedFiles.push(displayName);
+                    if (
+                        control.status !== "failed" &&
+                        control.status !== "canceled"
+                    ) {
+                        emitControlUpdate(
+                            control,
+                            "failed",
+                            getErrorMessage(error),
+                        );
+                    }
                 }
             }
         }
     } catch (error) {
         const message = getErrorMessage(error);
+        operationError = message;
         console.log("[download connection failed]", error);
         controls.forEach((control) => {
             if (
@@ -932,7 +1249,9 @@ export async function downloadFilesWithSftp(
                 control.status !== "complete" &&
                 control.status !== "failed"
             ) {
-                failedFiles.push(control.file.name);
+                failedFiles.push(
+                    control.file.relativePath ?? control.file.name,
+                );
                 emitControlUpdate(control, "failed", message);
             }
         });
@@ -942,11 +1261,13 @@ export async function downloadFilesWithSftp(
     }
 
     return {
-        ok: failedFiles.length === 0,
+        ok: failedFiles.length === 0 && !operationError,
         taskIds: request.files.map((file) => file.id),
         ...(failedFiles.length > 0
             ? { message: `下载失败：${failedFiles.join("、")}` }
-            : {}),
+            : operationError
+              ? { message: operationError }
+              : {}),
     };
 }
 

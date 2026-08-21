@@ -16,6 +16,8 @@ import type {
     OpenLocalPathResponse,
     PickSshIdentityResponse,
     PickDownloadDirectoryResponse,
+    PrepareRemoteDownloadRequest,
+    PrepareRemoteDownloadResponse,
     SendFilesRequest,
     SendFilesResponse,
     SshAuthenticationRequest,
@@ -62,6 +64,9 @@ declare global {
             browseRemoteDirectory: (
                 request: BrowseRemoteDirectoryRequest,
             ) => Promise<BrowseRemoteDirectoryResponse>;
+            prepareRemoteDownload: (
+                request: PrepareRemoteDownloadRequest,
+            ) => Promise<PrepareRemoteDownloadResponse>;
             pickDownloadDirectory: () => Promise<PickDownloadDirectoryResponse>;
             openLocalPath: (
                 request: OpenLocalPathRequest,
@@ -80,6 +85,13 @@ declare global {
             ) => Promise<TransferControlResponse>;
             listTransferHistory: () => Promise<TransferHistoryItem[]>;
             clearTransferHistory: () => Promise<ClearTransferHistoryResponse>;
+            minimizeWindow: () => Promise<void>;
+            toggleMaximizeWindow: () => Promise<boolean>;
+            isWindowMaximized: () => Promise<boolean>;
+            closeWindow: () => Promise<void>;
+            onWindowMaximizedChange: (
+                callback: (maximized: boolean) => void,
+            ) => () => void;
             onTransferUpdate: (
                 callback: (update: TransferProgressEvent) => void,
             ) => () => void;

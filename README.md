@@ -1,8 +1,14 @@
 # Transmit
 
-Transmit 是一个基于 Electron + React + TypeScript 的局域网文件传输桌面应用原型。
+Transmit 是一个基于 Electron + React + TypeScript 的个人 SSH/SFTP 文件传输桌面应用。
 
 当前仓库只保留桌面前端和 Electron 主进程代码。旧 Python 核心、旧 PySide GUI 和 Python 项目配置已经移除；文件发送由 Electron 主进程中的 SSH/SFTP 传输层提供。
+
+## 产品定位
+
+- 这是个人自用工具，不以公开发布、账号体系或多人协作为当前目标。
+- 当前只完成 PC 端，并保持 Windows 与 macOS 两端可用；项目提供两端的本地打包配置，但不建设公开发布流程。
+- 手机端与多端配置/历史同步属于后续阶段；桌面端先把传输正确性、目录语义和日常体验打稳。
 
 ## 当前功能
 
@@ -14,11 +20,13 @@ Transmit 是一个基于 Electron + React + TypeScript 的局域网文件传输�
 - 文件选择区域和文件卡片列表。
 - 选择文件后点击在线设备，或拖拽文件到设备并通过 SFTP 发送。
 - 拖入文件夹时先汇总确认，再递归加入全部普通文件；选择区按文件夹归组，上传时保留目录结构。
-- 选择在线设备、浏览远端目录并通过 SFTP 下载到本机。
+- 选择在线设备、浏览远端目录；文件与文件夹均可勾选，文件夹通过 SFTP 递归下载并保留空目录和层级结构。
 - 真实字节进度、实时速度、暂停、继续、取消和失败原因反馈。
 - 发送、接收、历史三段式导航，以及可持久化的传输历史。
-- 跨页面的底部传输队列，可折叠查看上传和下载任务。
+- 跨页面的底部传输队列；同一文件夹聚合为一项，支持整体进度、组级控制和按需展开文件明细。
 - 一体化 SSH 鉴权：选择密钥、确认主机指纹、测试连接和一次性密码授权公钥。
+- 统一的应用内确认框和轻提示，不依赖系统原生 `confirm/alert`。
+- 可持久化的“万事屋模式”视觉主题；角色图片仅作为本地个人主题素材，不作为公开发行资源。
 - Electron main 读取本机目标配置文件。
 
 ## 开发命令
@@ -53,12 +61,42 @@ cd desktop
 npm run build
 ```
 
+运行传输边界的自动化测试：
+
+```bash
+cd desktop
+npm test
+```
+
+生成 Windows x64 解包应用：
+
+```bash
+cd desktop
+npm run pack:win
+```
+
+生成 Windows x64 安装版与便携版：
+
+```bash
+cd desktop
+npm run dist:win
+```
+
+在 macOS 上生成当前架构的解包应用或 DMG/ZIP：
+
+```bash
+cd desktop
+npm run pack:mac
+npm run dist:mac
+```
+
+打包产物位于 `desktop/out/`。个人自用包默认不签名，因此 Windows 或 macOS 可能显示系统安全提示。
+
 ## 项目结构
 
 ```text
-desktop/         Electron + React + TypeScript 桌面应用
+desktop/         Electron + React + TypeScript 桌面应用及自动化测试
 docs/            学习记录和项目说明
-tests/           预留测试目录
 ```
 
 重要入口：
@@ -134,6 +172,8 @@ Windows: %USERPROFILE%\.ssh\config
 - Electron main 负责设备配置、按需 SSH 导入、SSH/SFTP 传输和历史持久化。
 - 传输中的文件先写入远端临时文件，成功后再重命名；取消或失败时会清理未完成文件。
 - 文件夹扫描由 Electron main 完成，不跟随符号链接；单次最多接受 20,000 个文件，并会汇总提示无法读取的项目。
+- 远端文件夹下载会先在 Electron main 中预扫描，再把稳定的文件任务交给 React；下载路径逐段校验并在本机重建，避免目录逃逸。
+- 下载同名文件夹时会创建 `folder (1)` 形式的独立副本；文件夹中的空目录也会保留，不与已有目录静默合并。
 - 上传目标目录不存在时会尝试逐级创建；上传或下载遇到同名文件时会自动保留带序号的副本，不直接覆盖原文件。
 
 传输层支持设备中配置的 `IdentityFile`、`SSH_AUTH_SOCK` 提供的 SSH agent，并会依次尝试用户目录下的 `id_ed25519`、`id_ecdsa` 和 `id_rsa`。远端密码仅用于安装公钥；当前不提供加密私钥口令输入。

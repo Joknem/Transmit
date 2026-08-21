@@ -96,6 +96,33 @@ export type BrowseRemoteDirectoryResponse = {
     message?: string;
 };
 
+export type PrepareRemoteDownloadRequest = BrowseRemoteDirectoryRequest & {
+    paths: string[];
+};
+
+export type DownloadDirectoryPayload = {
+    relativePath: string;
+    folderGroupId: string;
+    folderName: string;
+};
+
+export type RemoteDownloadFolderSummary = {
+    id: string;
+    name: string;
+    path: string;
+    fileCount: number;
+    totalSize: number;
+};
+
+export type PrepareRemoteDownloadResponse = {
+    ok: boolean;
+    files: TransferFilePayload[];
+    directories: DownloadDirectoryPayload[];
+    folders: RemoteDownloadFolderSummary[];
+    skippedCount: number;
+    message?: string;
+};
+
 export type PickDownloadDirectoryResponse = {
     path?: string;
 };
@@ -119,13 +146,14 @@ export type DownloadFilesRequest = {
     hostKeyFingerprint?: string;
     localDirectory: string;
     files: TransferFilePayload[];
+    directories?: DownloadDirectoryPayload[];
 };
 
 export type DownloadFilesResponse = SendFilesResponse;
 
-export type TransferControlRequest = {
-    id: string;
-};
+export type TransferControlRequest =
+    | { id: string; ids?: never }
+    | { id?: never; ids: string[] };
 
 export type TransferControlResponse = {
     ok: boolean;

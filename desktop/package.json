@@ -1,6 +1,9 @@
 {
   "name": "transmit-desktop",
-  "version": "0.1.0",
+  "productName": "Transmit",
+  "version": "0.1.1",
+  "description": "A personal cross-platform SSH file transfer app.",
+  "author": "joknem",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.js",
@@ -8,9 +11,15 @@
     "dev": "npm run build:electron && concurrently -k -n VITE,ELECTRON-TS,ELECTRON -c blue,yellow,green \"vite --host 127.0.0.1\" \"tsc -p electron/tsconfig.json --watch --preserveWatchOutput\" \"npm:dev:electron\"",
     "dev:electron": "wait-on http://127.0.0.1:5173 dist-electron/main.js && nodemon --watch dist-electron --ext js --delay 300ms --exec \"electron .\"",
     "dev:web": "vite --host 127.0.0.1",
+    "test": "vitest run --environment=node",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build:electron": "tsc -p electron/tsconfig.json",
     "build": "npm run typecheck && npm run build:electron && vite build",
+    "verify": "npm test && npm run build",
+    "pack:win": "npm run verify && electron-builder --win --x64 --dir",
+    "dist:win": "npm run verify && electron-builder --win nsis portable --x64",
+    "pack:mac": "npm run verify && electron-builder --mac --dir",
+    "dist:mac": "npm run verify && electron-builder --mac dmg zip",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
@@ -27,9 +36,58 @@
     "@vitejs/plugin-react": "^6.0.2",
     "concurrently": "^10.0.0",
     "electron": "^42.7.0",
+    "electron-builder": "^26.15.7",
     "nodemon": "^3.1.14",
     "typescript": "^6.0.3",
     "vite": "^8.0.14",
+    "vitest": "^4.1.11",
     "wait-on": "^9.0.10"
+  },
+  "build": {
+    "appId": "dev.joknem.transmit",
+    "productName": "Transmit",
+    "asar": true,
+    "directories": {
+      "output": "out",
+      "buildResources": "resources"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "resources/icons/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "resources/icons/icon.icns",
+      "category": "public.app-category.utilities"
+    }
   }
 }

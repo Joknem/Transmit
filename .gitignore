@@ -39,6 +39,21 @@ temp/
 !.env.example
 *.local
 
+# SSH credentials and Transmit runtime data
+.ssh/
+**/.ssh/
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+*.pem
+*.key
+config.json
+history.json
+*.part
+
 # OS and editor noise
 .DS_Store
 Thumbs.db

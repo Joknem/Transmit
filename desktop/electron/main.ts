@@ -36,6 +36,8 @@ import type {
     PickedFilePayload,
     PickDownloadDirectoryResponse,
     PickSshIdentityResponse,
+    PrepareRemoteDownloadRequest,
+    PrepareRemoteDownloadResponse,
     SendFilesRequest,
     SendFilesResponse,
     SshAuthenticationRequest,
@@ -65,6 +67,7 @@ import {
     cancelTransfer,
     downloadFilesWithSftp,
     pauseTransfer,
+    prepareRemoteDownload,
     resumeTransfer,
     sendFilesWithSftp,
 } from "./transfer.js";
@@ -78,6 +81,27 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const devServerUrl = "http://127.0.0.1:5173";
 
 app.setName("Transmit");
+if (process.platform === "win32") {
+    app.setAppUserModelId("dev.joknem.transmit");
+}
+
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+let activeTransferOperations = 0;
+let allowExitWithActiveTransfers = false;
+let closeConfirmationPromise: Promise<void> | undefined;
+
+async function trackActiveTransfer<T>(operation: () => Promise<T>) {
+    activeTransferOperations += 1;
+    try {
+        return await operation();
+    } finally {
+        activeTransferOperations -= 1;
+    }
+}
+
+function hasActiveTransfers() {
+    return activeTransferOperations > 0;
+}
 
 function isTargetType(type: string): type is TargetType {
     return type === "pc" || type === "nas" || type === "smartphone";
@@ -547,18 +571,20 @@ ipcMain.handle(
 ipcMain.handle(
     "transfer:send",
     async (event, payload: SendFilesRequest): Promise<SendFilesResponse> => {
-        const history = createHistoryEmitter({
-            sender: event.sender,
-            files: payload.files,
-            direction: "send",
-            targetId: payload.targetId,
-            targetName: payload.targetName,
-            targetHost: payload.host,
-            destination: payload.dest,
+        return trackActiveTransfer(async () => {
+            const history = createHistoryEmitter({
+                sender: event.sender,
+                files: payload.files,
+                direction: "send",
+                targetId: payload.targetId,
+                targetName: payload.targetName,
+                targetHost: payload.host,
+                destination: payload.dest,
+            });
+            const response = await sendFilesWithSftp(payload, history.emit);
+            await history.waitForWrites();
+            return response;
         });
-        const response = await sendFilesWithSftp(payload, history.emit);
-        await history.waitForWrites();
-        return response;
     },
 );
 
@@ -568,6 +594,15 @@ ipcMain.handle(
         _event,
         request: BrowseRemoteDirectoryRequest,
     ): Promise<BrowseRemoteDirectoryResponse> => browseRemoteDirectory(request),
+);
+
+ipcMain.handle(
+    "remote:prepare-download",
+    (
+        _event,
+        request: PrepareRemoteDownloadRequest,
+    ): Promise<PrepareRemoteDownloadResponse> =>
+        prepareRemoteDownload(request),
 );
 
 ipcMain.handle(
@@ -603,38 +638,98 @@ ipcMain.handle(
         event,
         payload: DownloadFilesRequest,
     ): Promise<DownloadFilesResponse> => {
-        const history = createHistoryEmitter({
-            sender: event.sender,
-            files: payload.files,
-            direction: "receive",
-            targetId: payload.targetId,
-            targetName: payload.targetName,
-            targetHost: payload.host,
-            destination: payload.localDirectory,
+        return trackActiveTransfer(async () => {
+            const history = createHistoryEmitter({
+                sender: event.sender,
+                files: payload.files,
+                direction: "receive",
+                targetId: payload.targetId,
+                targetName: payload.targetName,
+                targetHost: payload.host,
+                destination: payload.localDirectory,
+            });
+            const response = await downloadFilesWithSftp(
+                payload,
+                history.emit,
+            );
+            await history.waitForWrites();
+            return response;
         });
-        const response = await downloadFilesWithSftp(payload, history.emit);
-        await history.waitForWrites();
-        return response;
     },
 );
+
+function controlTransfers(
+    request: TransferControlRequest,
+    action: (transferId: string) => TransferControlResponse,
+): TransferControlResponse {
+    const requestedIds = Array.isArray(request.ids)
+        ? request.ids
+        : request.id
+          ? [request.id]
+          : [];
+    const transferIds = [...new Set(requestedIds)];
+    if (transferIds.length === 0) {
+        return { ok: false, message: "请选择要控制的传输任务" };
+    }
+
+    const failures = transferIds
+        .map((transferId) => action(transferId))
+        .filter((response) => !response.ok);
+    return failures.length === 0
+        ? { ok: true }
+        : {
+              ok: false,
+              message:
+                  failures.length === 1
+                      ? failures[0].message
+                      : `${failures.length} 个任务未能完成操作`,
+          };
+}
 
 ipcMain.handle(
     "transfer:pause",
     (_event, request: TransferControlRequest): TransferControlResponse =>
-        pauseTransfer(request.id),
+        controlTransfers(request, pauseTransfer),
 );
 
 ipcMain.handle(
     "transfer:resume",
     (_event, request: TransferControlRequest): TransferControlResponse =>
-        resumeTransfer(request.id),
+        controlTransfers(request, resumeTransfer),
 );
 
 ipcMain.handle(
     "transfer:cancel",
     (_event, request: TransferControlRequest): TransferControlResponse =>
-        cancelTransfer(request.id),
+        controlTransfers(request, cancelTransfer),
 );
+
+ipcMain.handle("window:minimize", (event): void => {
+    BrowserWindow.fromWebContents(event.sender)?.minimize();
+});
+
+ipcMain.handle("window:toggle-maximize", (event): boolean => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) {
+        return false;
+    }
+
+    if (window.isMaximized()) {
+        window.unmaximize();
+    } else {
+        window.maximize();
+    }
+
+    return window.isMaximized();
+});
+
+ipcMain.handle("window:is-maximized", (event): boolean =>
+    BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false,
+);
+
+ipcMain.handle("window:close", (event): void => {
+    BrowserWindow.fromWebContents(event.sender)?.close();
+});
 
 function createWindow() {
     const window = new BrowserWindow({
@@ -643,19 +738,71 @@ function createWindow() {
         minWidth: 980,
         minHeight: 700,
         title: "Transmit",
-        backgroundColor: "#edf5ff",
+        backgroundColor: "#f7f3e9",
+        autoHideMenuBar: process.platform === "win32",
         ...(process.platform === "darwin"
             ? {
                   titleBarStyle: "hiddenInset" as const,
                   trafficLightPosition: { x: 24, y: 22 },
               }
-            : {}),
+            : process.platform === "win32"
+              ? {
+                    titleBarStyle: "hidden" as const,
+                }
+              : {}),
         webPreferences: {
             preload: path.join(__dirname, "preload.js"),
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: false,
         },
+    });
+
+    if (process.platform === "win32") {
+        window.removeMenu();
+
+        const sendMaximizedState = () => {
+            if (!window.webContents.isDestroyed()) {
+                window.webContents.send(
+                    "window:maximized-change",
+                    window.isMaximized(),
+                );
+            }
+        };
+        window.on("maximize", sendMaximizedState);
+        window.on("unmaximize", sendMaximizedState);
+    }
+
+    window.on("close", (event) => {
+        if (allowExitWithActiveTransfers || !hasActiveTransfers()) {
+            return;
+        }
+
+        event.preventDefault();
+        if (closeConfirmationPromise) {
+            return;
+        }
+
+        closeConfirmationPromise = dialog
+            .showMessageBox(window, {
+                type: "warning",
+                title: "传输尚未完成",
+                message: "仍有文件正在传输",
+                detail: "现在退出会中断未完成的传输。是否退出 Transmit？",
+                buttons: ["继续传输", "退出应用"],
+                defaultId: 0,
+                cancelId: 0,
+                noLink: true,
+            })
+            .then(({ response }) => {
+                if (response === 1) {
+                    allowExitWithActiveTransfers = true;
+                    app.quit();
+                }
+            })
+            .finally(() => {
+                closeConfirmationPromise = undefined;
+            });
     });
 
     window.webContents.setWindowOpenHandler(({ url }) => {
@@ -670,18 +817,38 @@ function createWindow() {
     }
 }
 
-app.whenReady().then(() => {
-    createWindow();
+if (!hasSingleInstanceLock) {
+    app.quit();
+} else {
+    app.on("second-instance", () => {
+        const [window] = BrowserWindow.getAllWindows();
+        if (!window) {
+            if (app.isReady()) {
+                createWindow();
+            }
+            return;
+        }
 
-    app.on("activate", () => {
-        if (BrowserWindow.getAllWindows().length === 0) {
-            createWindow();
+        if (window.isMinimized()) {
+            window.restore();
+        }
+        window.show();
+        window.focus();
+    });
+
+    app.whenReady().then(() => {
+        createWindow();
+
+        app.on("activate", () => {
+            if (BrowserWindow.getAllWindows().length === 0) {
+                createWindow();
+            }
+        });
+    });
+
+    app.on("window-all-closed", () => {
+        if (process.platform !== "darwin") {
+            app.quit();
         }
     });
-});
-
-app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
-        app.quit();
-    }
-});
+}

@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="1024"
+    height="1024"
+    viewBox="0 0 1024 1024"
+    fill="none"
+>
+    <defs>
+        <linearGradient id="paper" x1="176" y1="104" x2="846" y2="920" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#FFFDF7" />
+            <stop offset="1" stop-color="#F2EBDD" />
+        </linearGradient>
+        <linearGradient id="plane" x1="252" y1="300" x2="724" y2="774" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#3B96DB" />
+            <stop offset="1" stop-color="#176CB7" />
+        </linearGradient>
+        <linearGradient id="fold" x1="382" y1="502" x2="648" y2="737" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#B8DCF5" />
+            <stop offset="1" stop-color="#75B5E6" />
+        </linearGradient>
+        <filter id="shadow" x="20" y="26" width="984" height="990" filterUnits="userSpaceOnUse">
+            <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#433B30" flood-opacity="0.20" />
+        </filter>
+        <filter id="plane-shadow" x="138" y="184" width="746" height="696" filterUnits="userSpaceOnUse">
+            <feDropShadow dx="0" dy="15" stdDeviation="14" flood-color="#164D79" flood-opacity="0.20" />
+        </filter>
+    </defs>
+
+    <g filter="url(#shadow)">
+        <rect x="72" y="58" width="880" height="880" rx="214" fill="url(#paper)" />
+        <rect
+            x="80"
+            y="66"
+            width="864"
+            height="864"
+            rx="206"
+            stroke="#D2C8B7"
+            stroke-width="16"
+        />
+        <path
+            d="M136 710C248 680 306 713 374 777C431 830 489 856 560 836"
+            stroke="#176CB7"
+            stroke-opacity="0.10"
+            stroke-width="18"
+            stroke-linecap="round"
+        />
+        <path
+            d="M126 758C238 729 301 754 365 810C412 851 460 874 518 871"
+            stroke="#176CB7"
+            stroke-opacity="0.07"
+            stroke-width="12"
+            stroke-linecap="round"
+        />
+    </g>
+
+    <g filter="url(#plane-shadow)">
+        <path
+            d="M176 480L836 224C857 216 876 236 868 257L670 814C663 836 635 842 619 825L493 683L401 775C384 792 354 783 349 759L315 590L180 527C159 517 156 488 176 480Z"
+            fill="url(#plane)"
+            stroke="#115A9E"
+            stroke-width="22"
+            stroke-linejoin="round"
+        />
+        <path
+            d="M320 585L748 330L493 683L401 775L349 759L315 590L320 585Z"
+            fill="url(#fold)"
+        />
+        <path
+            d="M320 585L748 330L493 683"
+            stroke="#EAF5FC"
+            stroke-width="22"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+        />
+        <path
+            d="M493 683L670 814L573 572"
+            fill="#0F5FA8"
+            fill-opacity="0.84"
+        />
+        <path
+            d="M493 683L670 814"
+            stroke="#0D548F"
+            stroke-width="16"
+            stroke-linecap="round"
+        />
+    </g>
+
+    <g transform="rotate(4 806 805)">
+        <rect x="714" y="713" width="184" height="184" rx="15" fill="#FBF4E8" />
+        <rect x="722" y="721" width="168" height="168" rx="9" stroke="#AD372F" stroke-width="15" />
+        <rect x="739" y="738" width="134" height="134" rx="3" stroke="#AD372F" stroke-opacity="0.72" stroke-width="5" />
+        <g stroke="#AD372F" stroke-width="18" stroke-linecap="square" stroke-linejoin="round">
+            <path d="M759 767H851" />
+            <path d="M814 768C807 801 792 834 761 856" />
+            <path d="M782 807H846V842C846 855 838 862 820 858" />
+        </g>
+    </g>
+</svg>

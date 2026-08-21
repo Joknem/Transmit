@@ -1,4 +1,5 @@
 import { Clock3, Download, Send } from "lucide-react";
+import { SidebarMascot } from "./YorozuyaDecor";
 
 export type AppSection = "send" | "receive" | "history";
 
@@ -19,7 +20,10 @@ type SidebarProps = {
     onSelect: (section: AppSection) => void;
 };
 
-export function Sidebar({ active, onSelect }: SidebarProps) {
+export function Sidebar({
+    active,
+    onSelect,
+}: SidebarProps) {
     return (
         <aside className="sidebar" aria-label="主导航">
             <nav>
@@ -45,6 +49,7 @@ export function Sidebar({ active, onSelect }: SidebarProps) {
                     );
                 })}
             </nav>
+            <SidebarMascot />
         </aside>
     );
 }

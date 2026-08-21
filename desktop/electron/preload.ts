@@ -22,6 +22,8 @@ import type {
     PickedFilePayload,
     PickDownloadDirectoryResponse,
     PickSshIdentityResponse,
+    PrepareRemoteDownloadRequest,
+    PrepareRemoteDownloadResponse,
     SendFilesRequest,
     SendFilesResponse,
     SshAuthenticationRequest,
@@ -35,7 +37,7 @@ import type {
 } from "./ipc.js";
 
 contextBridge.exposeInMainWorld("transmit", {
-    version: "0.1.0",
+    version: "0.1.1",
     platform: process.platform,
     listTargets: () => ipcRenderer.invoke("targets:list"),
     checkTargets: () => ipcRenderer.invoke("targets:check"),
@@ -75,6 +77,10 @@ contextBridge.exposeInMainWorld("transmit", {
         request: BrowseRemoteDirectoryRequest,
     ): Promise<BrowseRemoteDirectoryResponse> =>
         ipcRenderer.invoke("remote:browse", request),
+    prepareRemoteDownload: (
+        request: PrepareRemoteDownloadRequest,
+    ): Promise<PrepareRemoteDownloadResponse> =>
+        ipcRenderer.invoke("remote:prepare-download", request),
     pickDownloadDirectory: (): Promise<PickDownloadDirectoryResponse> =>
         ipcRenderer.invoke("downloads:pick-directory"),
     openLocalPath: (
@@ -101,6 +107,26 @@ contextBridge.exposeInMainWorld("transmit", {
         ipcRenderer.invoke("history:list"),
     clearTransferHistory: (): Promise<ClearTransferHistoryResponse> =>
         ipcRenderer.invoke("history:clear"),
+    minimizeWindow: (): Promise<void> =>
+        ipcRenderer.invoke("window:minimize"),
+    toggleMaximizeWindow: (): Promise<boolean> =>
+        ipcRenderer.invoke("window:toggle-maximize"),
+    isWindowMaximized: (): Promise<boolean> =>
+        ipcRenderer.invoke("window:is-maximized"),
+    closeWindow: (): Promise<void> => ipcRenderer.invoke("window:close"),
+    onWindowMaximizedChange: (callback: (maximized: boolean) => void) => {
+        const listener = (
+            _event: IpcRendererEvent,
+            maximized: boolean,
+        ) => {
+            callback(maximized);
+        };
+
+        ipcRenderer.on("window:maximized-change", listener);
+        return () => {
+            ipcRenderer.removeListener("window:maximized-change", listener);
+        };
+    },
     onTransferUpdate: (callback: (update: TransferProgressEvent) => void) => {
         const listener = (
             _event: IpcRendererEvent,

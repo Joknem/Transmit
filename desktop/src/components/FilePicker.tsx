@@ -10,6 +10,7 @@ import {
     Video,
 } from "lucide-react";
 import { useRef, type DragEvent } from "react";
+import { JustawayAccent } from "./YorozuyaDecor";
 
 type PickedFileListProps = {
     pickedFiles: PickedFile[];
@@ -57,16 +58,21 @@ function createFileDragPreview(fileCount: number) {
 function DropZone({ onOpenFilePicker, disabled }: DropZoneProps) {
     return (
         <div className="drop-zone">
+            <span className="drop-zone-kicker">万事屋 · FILE DELIVERY</span>
             <button
                 className="drop-icon"
                 type="button"
                 onClick={onOpenFilePicker}
                 disabled={disabled}
+                aria-label="选择要发送的文件"
             >
                 <UploadCloud size={38} strokeWidth={2.2} />
             </button>
             <strong>拖拽文件到这里</strong>
-            <span>或点击图标选择文件</span>
+            <span className="drop-zone-hint">
+                文件或文件夹均可，也可以点击图标选择
+            </span>
+            <JustawayAccent />
         </div>
     );
 }

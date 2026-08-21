@@ -79,8 +79,8 @@ export function HistoryPanel({
         <section className="content-panel history-panel">
             <div className="content-header history-header">
                 <div>
-                    <p className="eyebrow">历史</p>
-                    <h1>传输记录</h1>
+                    <p className="eyebrow">委托簿</p>
+                    <h1 className="page-title">传输记录</h1>
                 </div>
                 <div className="history-actions">
                     <button
@@ -139,8 +139,16 @@ export function HistoryPanel({
                     <span className="history-empty-icon">
                         <History size={27} />
                     </span>
-                    <strong>还没有传输记录</strong>
-                    <span>完成、失败或取消的任务会出现在这里</span>
+                    <strong className="default-copy">还没有传输记录</strong>
+                    <strong className="yorozuya-copy">
+                        还没有完成过传输委托
+                    </strong>
+                    <span className="default-copy">
+                        完成、失败或取消的任务会出现在这里
+                    </span>
+                    <span className="yorozuya-copy">
+                        每一次发送与接收，都会安静地留在这里
+                    </span>
                 </div>
             )}
 

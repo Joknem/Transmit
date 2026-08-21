@@ -5,9 +5,14 @@ import {
     Import,
     Plus,
     RefreshCw,
-    Send,
 } from "lucide-react";
 import { DeviceCard } from "./components/DeviceCard";
+import {
+    AppNotice,
+    ConfirmDialog,
+    type AppNoticeModel,
+    type ConfirmDialogModel,
+} from "./components/AppFeedback";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ReceivePanel } from "./components/ReceivePanel";
 import { Sidebar, type AppSection } from "./components/Sidebar";
@@ -15,6 +20,7 @@ import { SshImportPanel } from "./components/SshImportPanel";
 import type { TransferItemData } from "./components/TransferItem";
 import { TransferQueuePanel } from "./components/TransferQueuePanel";
 import { FilePickerArea, formatSize } from "./components/FilePicker";
+import { WindowControls } from "./components/WindowControls";
 import {
     TargetConfigPanel,
     type TargetConfigMode,
@@ -24,6 +30,7 @@ import type {
     CreateTargetRequest,
     DownloadFilesRequest,
     SendFilesRequest,
+    TransferControlRequest,
     TransferHistoryItem,
     TransferProgressEvent,
 } from "../electron/ipc";
@@ -38,10 +45,10 @@ type TargetPanelState =
 
 function removeTransferFromQueue(
     queue: TransferQueueState,
-    transferId: string,
+    transferIds: Set<string>,
 ): TransferQueueState {
     const hasTransfer = queue.items.some(
-        (transfer) => transfer.id === transferId,
+        (transfer) => transferIds.has(transfer.id),
     );
 
     if (!hasTransfer) {
@@ -49,8 +56,16 @@ function removeTransferFromQueue(
     }
 
     return {
-        items: queue.items.filter((transfer) => transfer.id !== transferId),
+        items: queue.items.filter((transfer) => !transferIds.has(transfer.id)),
     };
+}
+
+type TransferControlTarget = string | string[];
+
+function createTransferControlRequest(
+    target: TransferControlTarget,
+): TransferControlRequest {
+    return Array.isArray(target) ? { ids: target } : { id: target };
 }
 
 function getTransferSpeedText(update: TransferProgressEvent) {
@@ -165,6 +180,14 @@ function App() {
     const [transferQueueError, setTransferQueueError] = useState<string | null>(
         null,
     );
+    const [confirmDialog, setConfirmDialog] =
+        useState<ConfirmDialogModel | null>(null);
+    const [notice, setNotice] = useState<AppNoticeModel | null>(null);
+    const confirmResolverRef = useRef<
+        ((confirmed: boolean) => void) | null
+    >(null);
+    const noticeTimerRef = useRef<number | null>(null);
+    const addTargetMenuRef = useRef<HTMLDivElement>(null);
     const queuedTransfers = transferQueue.items;
     const completedOnlyTransfers = completedTransfers.filter(
         (completedTransfer) =>
@@ -199,6 +222,47 @@ function App() {
         }
     };
 
+    function requestConfirmation(model: ConfirmDialogModel) {
+        confirmResolverRef.current?.(false);
+        setConfirmDialog(model);
+        return new Promise<boolean>((resolve) => {
+            confirmResolverRef.current = resolve;
+        });
+    }
+
+    function resolveConfirmation(confirmed: boolean) {
+        const resolve = confirmResolverRef.current;
+        confirmResolverRef.current = null;
+        setConfirmDialog(null);
+        resolve?.(confirmed);
+    }
+
+    function dismissNotice() {
+        if (noticeTimerRef.current !== null) {
+            window.clearTimeout(noticeTimerRef.current);
+            noticeTimerRef.current = null;
+        }
+        setNotice(null);
+    }
+
+    function showNotice(
+        message: string,
+        tone: AppNoticeModel["tone"] = "info",
+    ) {
+        if (noticeTimerRef.current !== null) {
+            window.clearTimeout(noticeTimerRef.current);
+        }
+        setNotice({ id: Date.now(), message, tone });
+        if (tone === "error") {
+            noticeTimerRef.current = null;
+            return;
+        }
+        noticeTimerRef.current = window.setTimeout(() => {
+            setNotice(null);
+            noticeTimerRef.current = null;
+        }, 4600);
+    }
+
     useEffect(() => {
         void refreshTargets();
     }, []);
@@ -208,6 +272,52 @@ function App() {
             void refreshHistory();
         }
     }, [activeSection]);
+
+    useEffect(() => {
+        if (!showAddTargetMenu) {
+            return;
+        }
+
+        const closeWhenOutside = (event: PointerEvent | FocusEvent) => {
+            const target = event.target;
+            if (
+                target instanceof Node &&
+                !addTargetMenuRef.current?.contains(target)
+            ) {
+                setShowAddTargetMenu(false);
+            }
+        };
+        const closeWithEscape = (event: KeyboardEvent) => {
+            if (event.key === "Escape") {
+                event.preventDefault();
+                setShowAddTargetMenu(false);
+                addTargetMenuRef.current
+                    ?.querySelector<HTMLButtonElement>(
+                        ".add-target-button",
+                    )
+                    ?.focus();
+            }
+        };
+
+        document.addEventListener("pointerdown", closeWhenOutside);
+        document.addEventListener("focusin", closeWhenOutside);
+        document.addEventListener("keydown", closeWithEscape);
+        return () => {
+            document.removeEventListener("pointerdown", closeWhenOutside);
+            document.removeEventListener("focusin", closeWhenOutside);
+            document.removeEventListener("keydown", closeWithEscape);
+        };
+    }, [showAddTargetMenu]);
+
+    useEffect(
+        () => () => {
+            if (noticeTimerRef.current !== null) {
+                window.clearTimeout(noticeTimerRef.current);
+            }
+            confirmResolverRef.current?.(false);
+        },
+        [],
+    );
 
     useEffect(() => {
         const unsubscribe = window.transmit?.onTransferUpdate(
@@ -289,14 +399,21 @@ function App() {
         };
     }, []);
 
-    function removeTransfer(transferId: string) {
-        removedTransferIdsRef.current.add(transferId);
-        transferSnapshotsRef.current.delete(transferId);
+    function removeTransfer(target: TransferControlTarget) {
+        const transferIds = new Set(
+            Array.isArray(target) ? target : [target],
+        );
+        transferIds.forEach((transferId) => {
+            removedTransferIdsRef.current.add(transferId);
+            transferSnapshotsRef.current.delete(transferId);
+        });
         setCompletedTransfers((currentTransfers) =>
-            currentTransfers.filter((transfer) => transfer.id !== transferId),
+            currentTransfers.filter(
+                (transfer) => !transferIds.has(transfer.id),
+            ),
         );
         setTransferQueue((currentQueue) =>
-            removeTransferFromQueue(currentQueue, transferId),
+            removeTransferFromQueue(currentQueue, transferIds),
         );
     }
 
@@ -340,7 +457,10 @@ function App() {
                 }),
             });
             if (!response.ok) {
-                window.alert(response.message ?? "无法读取拖入的文件夹");
+                showNotice(
+                    response.message ?? "无法读取拖入的文件夹",
+                    "error",
+                );
                 return;
             }
 
@@ -357,11 +477,15 @@ function App() {
             if (response.folders.length > 0) {
                 const skippedHint =
                     response.skippedCount > 0
-                        ? `\n已忽略 ${response.skippedCount} 个无法读取、非普通文件或符号链接。`
+                        ? ` 已忽略 ${response.skippedCount} 个无法读取、非普通文件或符号链接。`
                         : "";
-                includeFolderFiles = window.confirm(
-                    `检测到 ${response.folders.length} 个文件夹，共 ${folderFileCount} 个文件（${formatSize(folderTotalSize)}）。\n\n是否递归添加其中的所有文件？发送时会保留原有目录结构。${skippedHint}`,
-                );
+                includeFolderFiles = await requestConfirmation({
+                    title: "添加文件夹中的全部文件？",
+                    description: `检测到 ${response.folders.length} 个文件夹，共 ${folderFileCount} 个文件（${formatSize(folderTotalSize)}）。`,
+                    detail: `确认后会递归加入，并在远端保留原有目录结构。${skippedHint}`,
+                    confirmLabel: "添加全部文件",
+                    icon: "folder",
+                });
             }
 
             appendPickedFiles([
@@ -373,13 +497,13 @@ function App() {
                 response.folders.length === 0 &&
                 response.skippedCount > 0
             ) {
-                window.alert(
+                showNotice(
                     `已忽略 ${response.skippedCount} 个无法读取、非普通文件或符号链接。`,
                 );
             }
         } catch (error) {
             console.log("读取拖入内容失败", error);
-            window.alert("无法读取拖入的文件或文件夹");
+            showNotice("无法读取拖入的文件或文件夹", "error");
         } finally {
             setIsInspectingDroppedPaths(false);
         }
@@ -426,11 +550,11 @@ function App() {
         }
     }
 
-    async function pauseTransfer(transferId: string) {
+    async function pauseTransfer(target: TransferControlTarget) {
         try {
-            const response = await window.transmit?.pauseTransfer({
-                id: transferId,
-            });
+            const response = await window.transmit?.pauseTransfer(
+                createTransferControlRequest(target),
+            );
             if (!response?.ok) {
                 setTransferQueueError(response?.message ?? "暂停传输失败");
             }
@@ -440,11 +564,11 @@ function App() {
         }
     }
 
-    async function resumeTransfer(transferId: string) {
+    async function resumeTransfer(target: TransferControlTarget) {
         try {
-            const response = await window.transmit?.resumeTransfer({
-                id: transferId,
-            });
+            const response = await window.transmit?.resumeTransfer(
+                createTransferControlRequest(target),
+            );
             if (!response?.ok) {
                 setTransferQueueError(response?.message ?? "继续传输失败");
             }
@@ -454,11 +578,11 @@ function App() {
         }
     }
 
-    async function cancelTransfer(transferId: string) {
+    async function cancelTransfer(target: TransferControlTarget) {
         try {
-            const response = await window.transmit?.cancelTransfer({
-                id: transferId,
-            });
+            const response = await window.transmit?.cancelTransfer(
+                createTransferControlRequest(target),
+            );
             if (!response?.ok) {
                 setTransferQueueError(response?.message ?? "取消传输失败");
             }
@@ -490,8 +614,15 @@ function App() {
         }
 
         const device = targetPanel.device;
-        const confirmationMessage = `确定删除设备“${device.name}”吗？\n\n这会从 Transmit 配置中永久删除该设备，但不会修改你的 SSH 配置。`;
-        if (!window.confirm(confirmationMessage)) {
+        const confirmed = await requestConfirmation({
+            title: `删除“${device.name}”？`,
+            description: "该设备会从 Transmit 配置中永久移除。",
+            detail: "你的 SSH config 和远端设备不会被修改。",
+            confirmLabel: "删除设备",
+            tone: "danger",
+            icon: "danger",
+        });
+        if (!confirmed) {
             return;
         }
 
@@ -517,7 +648,15 @@ function App() {
     }
 
     async function handleClearHistory() {
-        if (!window.confirm("确定清空全部传输记录吗？此操作无法撤销。")) {
+        const confirmed = await requestConfirmation({
+            title: "清空全部传输记录？",
+            description: "发送、接收、失败和取消记录都会被清空。",
+            detail: "正在运行的任务不会受到影响，此操作无法撤销。",
+            confirmLabel: "清空记录",
+            tone: "danger",
+            icon: "danger",
+        });
+        if (!confirmed) {
             return;
         }
 
@@ -576,6 +715,8 @@ function App() {
                 targetHost: device.host,
                 targetDest: device.dest,
                 direction: "send",
+                folderGroupId: file.folderGroupId,
+                folderName: file.folderName,
             }),
         );
         nextTransfers.forEach((transfer) => {
@@ -633,7 +774,7 @@ function App() {
         setTransferQueueError(null);
         const nextTransfers: TransferItemData[] = request.files.map((file) => ({
             id: file.id,
-            fileName: file.name,
+            fileName: file.relativePath ?? file.name,
             size: formatSize(file.size),
             totalBytes: file.size,
             progress: 0,
@@ -648,6 +789,8 @@ function App() {
             targetHost: request.host,
             targetDest: request.localDirectory,
             direction: "receive",
+            folderGroupId: file.folderGroupId,
+            folderName: file.folderName,
         }));
         nextTransfers.forEach((transfer) => {
             knownTransferIdsRef.current.add(transfer.id);
@@ -679,23 +822,28 @@ function App() {
 
     return (
         <main
-            className={["app-shell", isDraggingFiles ? "dragging-files" : ""]
+            className={[
+                "app-shell",
+                "yorozuya-paper",
+                `page-${activeSection}`,
+                `platform-${window.transmit?.platform ?? "web"}`,
+                isDraggingFiles ? "dragging-files" : "",
+            ]
                 .filter(Boolean)
                 .join(" ")}
         >
             <section className="window">
                 <header className="titlebar">
                     <div className="brand">
-                        <span className="brand-mark">
-                            <Send size={20} strokeWidth={2.4} />
+                        <span className="brand-copy">
+                            <strong>万事屋</strong>
+                            <small>よろずや · Transmit</small>
                         </span>
-                        <span>Transmit</span>
+                        <span className="brand-seal" aria-hidden="true">
+                            万
+                        </span>
                     </div>
-                    <div className="window-actions" aria-hidden="true">
-                        <span />
-                        <span />
-                        <span />
-                    </div>
+                    <WindowControls />
                 </header>
 
                 <div className="workspace">
@@ -711,8 +859,8 @@ function App() {
                         <section className="content-panel send-panel">
                         <div className="content-header">
                             <div>
-                                <p className="eyebrow">发送</p>
-                                <h1>远程目标</h1>
+                                <p className="eyebrow">远程目标</p>
+                                <h1 className="page-title">发送文件</h1>
                             </div>
                             <div className="toolbar">
                                 {isCheckingTargets && (
@@ -721,10 +869,14 @@ function App() {
                                         检测中
                                     </span>
                                 )}
-                                <div className="add-target-menu-wrap">
+                                <div
+                                    ref={addTargetMenuRef}
+                                    className="add-target-menu-wrap"
+                                >
                                     <button
                                         className="add-target-button"
                                         type="button"
+                                        aria-haspopup={true}
                                         aria-expanded={showAddTargetMenu}
                                         onClick={() =>
                                             setShowAddTargetMenu(
@@ -737,7 +889,9 @@ function App() {
                                         <ChevronDown size={14} />
                                     </button>
                                     {showAddTargetMenu && (
-                                        <div className="add-target-menu">
+                                        <div
+                                            className="add-target-menu"
+                                        >
                                             <button
                                                 type="button"
                                                 onClick={() => {
@@ -813,7 +967,12 @@ function App() {
                             )}
                             {!isCheckingTargets && devices.length === 0 && (
                                 <div className="device-grid-empty">
-                                    暂无远程目标
+                                    <span className="default-copy">
+                                        还没有远程目标
+                                    </span>
+                                    <span className="yorozuya-copy">
+                                        今天还没有远程委托
+                                    </span>
                                 </div>
                             )}
                             {devices.map((device) => {
@@ -959,6 +1118,20 @@ function App() {
                                 ? handleDeleteTarget
                                 : undefined
                         }
+                    />
+                )}
+                {confirmDialog && (
+                    <ConfirmDialog
+                        {...confirmDialog}
+                        onCancel={() => resolveConfirmation(false)}
+                        onConfirm={() => resolveConfirmation(true)}
+                    />
+                )}
+                {notice && (
+                    <AppNotice
+                        key={notice.id}
+                        {...notice}
+                        onClose={dismissNotice}
                     />
                 )}
             </section>

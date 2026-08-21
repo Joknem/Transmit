@@ -29,6 +29,8 @@ export type TransferItemData = {
     targetDest?: string;
     errorMessage?: string;
     direction: "send" | "receive";
+    folderGroupId?: string;
+    folderName?: string;
 };
 
 type TransferItemProps = {

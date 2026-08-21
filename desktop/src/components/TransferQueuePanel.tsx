@@ -1,6 +1,13 @@
-import { FileText } from "lucide-react";
+import { ChevronDown, ChevronRight, FileText, Folder } from "lucide-react";
+import { useMemo } from "react";
+import {
+    createTransferQueueEntries,
+    type TransferQueueEntry,
+} from "../transfer-queue-model";
 import { formatSize } from "./FilePicker";
+import { TransferGroupItem } from "./TransferGroupItem";
 import { TransferItem, type TransferItemData } from "./TransferItem";
+import { JustawayAccent } from "./YorozuyaDecor";
 
 type TransferQueuePanelProps = {
     transfers: TransferItemData[];
@@ -10,10 +17,10 @@ type TransferQueuePanelProps = {
     onToggleExpanded: () => void;
     onToggleCompleted: () => void;
     onDismissError: () => void;
-    onPause: (id: string) => void;
-    onResume: (id: string) => void;
-    onCancel: (id: string) => void;
-    onRemove: (id: string) => void;
+    onPause: (target: string | string[]) => void;
+    onResume: (target: string | string[]) => void;
+    onCancel: (target: string | string[]) => void;
+    onRemove: (target: string | string[]) => void;
     onOpenLocation: (path: string) => void;
 };
 
@@ -31,39 +38,69 @@ export function TransferQueuePanel({
     onRemove,
     onOpenLocation,
 }: TransferQueuePanelProps) {
-    const activeTransfers = transfers.filter(
-        (transfer) => transfer.status !== "complete",
+    const entries = useMemo(
+        () => createTransferQueueEntries(transfers),
+        [transfers],
     );
-    const completedTransfers = transfers.filter(
-        (transfer) => transfer.status === "complete",
+    const activeEntries = entries.filter(
+        (entry) => entry.status !== "complete",
     );
-    const runningCount = activeTransfers.filter(
-        (transfer) => transfer.status === "running",
+    const completedEntries = entries.filter(
+        (entry) => entry.status === "complete",
+    );
+    const runningCount = activeEntries.filter(
+        (entry) => entry.status === "running",
     ).length;
-    const totalSpeed = transfers.reduce(
-        (total, transfer) =>
-            transfer.status === "running"
-                ? total + transfer.speedBytesPerSecond
+    const totalSpeed = entries.reduce(
+        (total, entry) =>
+            entry.status === "running"
+                ? total + entry.speedBytesPerSecond
                 : total,
         0,
     );
-    const featuredTransfer =
-        activeTransfers.find((transfer) => transfer.status === "running") ??
-        activeTransfers[0] ??
-        completedTransfers[completedTransfers.length - 1] ??
+    const featuredEntry =
+        activeEntries.find((entry) => entry.status === "running") ??
+        activeEntries[0] ??
+        completedEntries[completedEntries.length - 1] ??
         null;
 
-    const renderTransfer = (transfer: TransferItemData) => (
-        <TransferItem
-            key={transfer.id}
-            transfer={transfer}
-            onPause={onPause}
-            onResume={onResume}
-            onCancel={onCancel}
-            onRemove={onRemove}
-            onOpenLocation={onOpenLocation}
-        />
-    );
+    const renderEntry = (entry: TransferQueueEntry) =>
+        entry.kind === "folder" ? (
+            <TransferGroupItem
+                key={entry.id}
+                group={entry}
+                onPause={onPause}
+                onResume={onResume}
+                onCancel={onCancel}
+                onRemove={onRemove}
+                onOpenLocation={onOpenLocation}
+            />
+        ) : (
+            <TransferItem
+                key={entry.id}
+                transfer={entry.transfer}
+                onPause={onPause}
+                onResume={onResume}
+                onCancel={onCancel}
+                onRemove={onRemove}
+                onOpenLocation={onOpenLocation}
+            />
+        );
+
+    const featuredName =
+        featuredEntry?.kind === "folder"
+            ? featuredEntry.folderName
+            : featuredEntry?.transfer.fileName;
+    const featuredDetail = featuredEntry
+        ? [
+              featuredEntry.direction === "receive"
+                  ? `从 ${featuredEntry.targetName} 接收`
+                  : `发送到 ${featuredEntry.targetName}`,
+              featuredEntry.kind === "folder"
+                  ? `${featuredEntry.completedCount} / ${featuredEntry.fileCount} 个文件`
+                  : featuredEntry.transfer.speed,
+          ].join(" · ")
+        : "";
 
     return (
         <section
@@ -75,7 +112,9 @@ export function TransferQueuePanel({
             <div className="queue-title">
                 <div className="queue-heading">
                     <h2>传输队列</h2>
-                    <span>{transfers.length}</span>
+                    <span title={`共 ${transfers.length} 个文件`}>
+                        {entries.length}
+                    </span>
                 </div>
                 <div className="queue-summary">
                     <span>
@@ -89,7 +128,7 @@ export function TransferQueuePanel({
                     <span>
                         已完成
                         <strong>
-                            {completedTransfers.length} / {transfers.length}
+                            {completedEntries.length} / {entries.length}
                         </strong>
                     </span>
                 </div>
@@ -97,32 +136,41 @@ export function TransferQueuePanel({
                     type="button"
                     className="queue-toggle-button"
                     onClick={onToggleExpanded}
+                    aria-label={isExpanded ? "收起传输队列" : "展开传输队列"}
+                    aria-expanded={isExpanded}
                 >
-                    {isExpanded ? "收起" : "展开"}
+                    <span>{isExpanded ? "收起" : "展开"}</span>
+                    {isExpanded ? (
+                        <ChevronDown size={15} />
+                    ) : (
+                        <ChevronRight size={15} />
+                    )}
                 </button>
             </div>
 
-            {!isExpanded && featuredTransfer && (
+            {!isExpanded && featuredEntry && (
                 <div className="queue-collapsed-summary">
-                    <span className="queue-collapsed-icon">
-                        <FileText size={18} />
+                    <span
+                        className={`queue-collapsed-icon ${
+                            featuredEntry.kind === "folder" ? "folder" : ""
+                        }`}
+                    >
+                        {featuredEntry.kind === "folder" ? (
+                            <Folder size={18} />
+                        ) : (
+                            <FileText size={18} />
+                        )}
                     </span>
                     <div className="queue-collapsed-copy">
-                        <strong>{featuredTransfer.fileName}</strong>
-                        <span>
-                            {featuredTransfer.direction === "receive"
-                                ? `从 ${featuredTransfer.targetName} 接收`
-                                : `发送到 ${featuredTransfer.targetName}`}
-                            {" · "}
-                            {featuredTransfer.speed}
-                        </span>
+                        <strong>{featuredName}</strong>
+                        <span>{featuredDetail}</span>
                     </div>
                     <div className="queue-collapsed-progress">
-                        <span>{featuredTransfer.progress}%</span>
+                        <span>{featuredEntry.progress}%</span>
                         <div className="mini-progress-track">
                             <i
                                 style={{
-                                    width: `${featuredTransfer.progress}%`,
+                                    width: `${featuredEntry.progress}%`,
                                 }}
                             />
                         </div>
@@ -130,8 +178,11 @@ export function TransferQueuePanel({
                 </div>
             )}
 
-            {!isExpanded && !featuredTransfer && (
-                <div className="queue-collapsed-empty">暂无传输任务</div>
+            {!isExpanded && !featuredEntry && (
+                <div className="queue-collapsed-empty">
+                    <JustawayAccent compact />
+                    <span>今天还没有新的传输委托</span>
+                </div>
             )}
 
             {isExpanded && errorMessage && (
@@ -143,28 +194,28 @@ export function TransferQueuePanel({
                 </div>
             )}
 
-            {isExpanded && activeTransfers.length > 0 && (
+            {isExpanded && activeEntries.length > 0 && (
                 <div className="transfer-list">
-                    {activeTransfers.map(renderTransfer)}
-                    {completedTransfers.length > 0 && (
+                    {activeEntries.map(renderEntry)}
+                    {completedEntries.length > 0 && (
                         <div className="completed-transfer-group">
                             <button
                                 className="completed-transfer-toggle"
                                 type="button"
                                 onClick={onToggleCompleted}
                             >
-                                <span>已完成 {completedTransfers.length} 个</span>
+                                <span>已完成 {completedEntries.length} 项</span>
                                 <strong>{showCompleted ? "收起" : "展开"}</strong>
                             </button>
-                            {showCompleted && completedTransfers.map(renderTransfer)}
+                            {showCompleted && completedEntries.map(renderEntry)}
                         </div>
                     )}
                 </div>
             )}
 
             {isExpanded &&
-                activeTransfers.length === 0 &&
-                completedTransfers.length > 0 && (
+                activeEntries.length === 0 &&
+                completedEntries.length > 0 && (
                     <div className="transfer-list completed-only-list">
                         <div className="completed-transfer-group">
                             <button
@@ -172,18 +223,21 @@ export function TransferQueuePanel({
                                 type="button"
                                 onClick={onToggleCompleted}
                             >
-                                <span>已完成 {completedTransfers.length} 个</span>
+                                <span>已完成 {completedEntries.length} 项</span>
                                 <strong>
                                     {showCompleted ? "收起" : "查看记录"}
                                 </strong>
                             </button>
-                            {showCompleted && completedTransfers.map(renderTransfer)}
+                            {showCompleted && completedEntries.map(renderEntry)}
                         </div>
                     </div>
                 )}
 
-            {isExpanded && transfers.length === 0 && (
-                <div className="transfer-empty">暂无传输任务</div>
+            {isExpanded && entries.length === 0 && (
+                <div className="transfer-empty">
+                    <JustawayAccent compact />
+                    <span>今天还没有新的传输委托</span>
+                </div>
             )}
         </section>
     );

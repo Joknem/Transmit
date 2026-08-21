@@ -166,10 +166,33 @@ export function getLegacyDeviceConfigPath() {
     return path.join(os.homedir(), ".config", "transmit", "config.json");
 }
 
+async function writeJsonAtomically(filePath: string, value: unknown) {
+    const directoryPath = path.dirname(filePath);
+    const temporaryPath = path.join(
+        directoryPath,
+        `.${path.basename(filePath)}.${process.pid}-${crypto.randomUUID()}.tmp`,
+    );
+    let committed = false;
+
+    await fs.mkdir(directoryPath, { recursive: true });
+    try {
+        await fs.writeFile(
+            temporaryPath,
+            `${JSON.stringify(value, null, 4)}\n`,
+            { encoding: "utf-8", flag: "wx" },
+        );
+        await fs.rename(temporaryPath, filePath);
+        committed = true;
+    } finally {
+        if (!committed) {
+            await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+        }
+    }
+}
+
 export async function writeDeviceConfig(config: DeviceConfig) {
     const configPath = getDeviceConfigPath();
-    await fs.mkdir(path.dirname(configPath), { recursive: true });
-    await fs.writeFile(configPath, `${JSON.stringify(config, null, 4)}\n`);
+    await writeJsonAtomically(configPath, config);
 }
 
 async function readJsonFile(filePath: string) {
