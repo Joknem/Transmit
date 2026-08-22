@@ -29,10 +29,13 @@ import type { Device, PickedFile } from "./types";
 import type {
     CreateTargetRequest,
     DownloadFilesRequest,
+    ListRecoverableTransfersResponse,
+    RecoverableTransferItem,
     SendFilesRequest,
     TransferControlRequest,
     TransferHistoryItem,
     TransferProgressEvent,
+    TransferVerification,
 } from "../electron/ipc";
 
 type TransferQueueState = {
@@ -68,6 +71,63 @@ function createTransferControlRequest(
     return Array.isArray(target) ? { ids: target } : { id: target };
 }
 
+function getTransferIds(target: TransferControlTarget) {
+    return [...new Set(Array.isArray(target) ? target : [target])];
+}
+
+function getHydratedTransferSpeed(status: RecoverableTransferItem["status"]) {
+    return {
+        waiting: "等待中",
+        running: "传输中",
+        paused: "已暂停",
+        verifying: "校验中",
+        interrupted: "等待恢复",
+    }[status];
+}
+
+function createHydratedTransfer(
+    item: RecoverableTransferItem,
+): TransferItemData {
+    const progress =
+        item.totalBytes <= 0
+            ? 0
+            : Math.min(
+                  100,
+                  Math.max(
+                      0,
+                      Math.round(
+                          (item.transferredBytes / item.totalBytes) * 100,
+                      ),
+                  ),
+              );
+
+    return {
+        id: item.id,
+        fileName: item.fileName,
+        size: formatSize(item.totalBytes),
+        progress,
+        speed: getHydratedTransferSpeed(item.status),
+        icon: FileText,
+        color:
+            item.status === "interrupted" || item.status === "paused"
+                ? "amber"
+                : "blue",
+        totalBytes: item.totalBytes,
+        transferredBytes: item.transferredBytes,
+        speedBytesPerSecond: 0,
+        status: item.status,
+        targetId: item.targetId,
+        targetName: item.targetName,
+        targetHost: item.targetHost,
+        targetDest: item.destination,
+        errorMessage: item.errorMessage,
+        retryable: item.retryable,
+        direction: item.direction,
+        folderGroupId: item.folderGroupId,
+        folderName: item.folderName,
+    };
+}
+
 function getTransferSpeedText(update: TransferProgressEvent) {
     if (update.status === "waiting") {
         return "等待中";
@@ -75,6 +135,14 @@ function getTransferSpeedText(update: TransferProgressEvent) {
 
     if (update.status === "paused") {
         return "已暂停";
+    }
+
+    if (update.status === "interrupted") {
+        return "等待恢复";
+    }
+
+    if (update.status === "verifying") {
+        return "校验中";
     }
 
     if (update.status === "failed") {
@@ -120,7 +188,20 @@ function applyTransferUpdate(
         speed: getTransferSpeedText(update),
         status: update.status,
         errorMessage: update.errorMessage,
+        retryable:
+            update.status === "interrupted"
+                ? (update.retryable ?? transfer.retryable ?? true)
+                : update.retryable,
+        isRecovering: false,
     };
+}
+
+function isTerminalTransferStatus(status: TransferProgressEvent["status"]) {
+    return (
+        status === "complete" ||
+        status === "failed" ||
+        status === "canceled"
+    );
 }
 
 function upsertTransfer(
@@ -150,6 +231,12 @@ function App() {
     const [historyError, setHistoryError] = useState<string | null>(null);
     const [showAddTargetMenu, setShowAddTargetMenu] = useState(false);
     const [showQueue, setShowQueue] = useState(false);
+    const [verificationMode, setVerificationMode] =
+        useState<TransferVerification>(() =>
+            window.localStorage.getItem("transmit:verification") === "sha256"
+                ? "sha256"
+                : "size",
+        );
     const [pickedFiles, setPickedFiles] = useState<PickedFile[]>([]);
     const [isInspectingDroppedPaths, setIsInspectingDroppedPaths] =
         useState(false);
@@ -164,6 +251,15 @@ function App() {
     const removedTransferIdsRef = useRef(new Set<string>());
     const completedTransferIdsRef = useRef(new Set<string>());
     const transferSnapshotsRef = useRef(new Map<string, TransferItemData>());
+    const pendingTransferUpdatesRef = useRef(
+        new Map<string, TransferProgressEvent>(),
+    );
+    const recoveryHydrationPromiseRef = useRef<
+        Promise<ListRecoverableTransfersResponse> | undefined
+    >(undefined);
+    const recoveryHydratedRef = useRef(false);
+    const recoveringTransferIdsRef = useRef(new Map<string, symbol>());
+    const discardingTransferIdsRef = useRef(new Set<string>());
     const [isDraggingFiles, setIsDraggingFiles] = useState(false);
     const [dragOverDeviceId, setDragOverDeviceId] = useState<string | null>(null);
     const [isCheckingTargets, setIsCheckingTargets] = useState(true);
@@ -268,6 +364,10 @@ function App() {
     }, []);
 
     useEffect(() => {
+        window.localStorage.setItem("transmit:verification", verificationMode);
+    }, [verificationMode]);
+
+    useEffect(() => {
         if (activeSection === "history") {
             void refreshHistory();
         }
@@ -320,101 +420,294 @@ function App() {
     );
 
     useEffect(() => {
-        const unsubscribe = window.transmit?.onTransferUpdate(
-            (update: TransferProgressEvent) => {
+        const transmit = window.transmit;
+        if (!transmit) {
+            return;
+        }
+
+        let disposed = false;
+        const refreshTransferHistory = () => {
+            void transmit
+                .listTransferHistory()
+                .then((entries) => {
+                    if (!disposed) {
+                        setHistoryEntries(entries);
+                    }
+                })
+                .catch((error) =>
+                    console.log("刷新传输历史失败", error),
+                );
+        };
+        const handleTransferUpdate = (update: TransferProgressEvent) => {
+            if (isTerminalTransferStatus(update.status)) {
+                refreshTransferHistory();
+            }
+
+            if (removedTransferIdsRef.current.has(update.id)) {
+                return;
+            }
+
+            if (!knownTransferIdsRef.current.has(update.id)) {
+                const pendingUpdates = pendingTransferUpdatesRef.current;
                 if (
-                    !knownTransferIdsRef.current.has(update.id) ||
-                    removedTransferIdsRef.current.has(update.id)
+                    !pendingUpdates.has(update.id) &&
+                    pendingUpdates.size >= 500
                 ) {
+                    const oldestId = pendingUpdates.keys().next().value;
+                    if (typeof oldestId === "string") {
+                        pendingUpdates.delete(oldestId);
+                    }
+                }
+                pendingUpdates.set(update.id, update);
+                return;
+            }
+
+            recoveringTransferIdsRef.current.delete(update.id);
+            const transferSnapshot = transferSnapshotsRef.current.get(
+                update.id,
+            );
+            const nextTransferSnapshot = transferSnapshot
+                ? applyTransferUpdate(transferSnapshot, update)
+                : null;
+
+            if (nextTransferSnapshot) {
+                transferSnapshotsRef.current.set(
+                    update.id,
+                    nextTransferSnapshot,
+                );
+            }
+
+            setTransferQueue((currentQueue) => {
+                const hasTransfer = currentQueue.items.some(
+                    (transfer) => transfer.id === update.id,
+                );
+
+                if (!hasTransfer) {
+                    return currentQueue;
+                }
+
+                return {
+                    ...currentQueue,
+                    items: currentQueue.items.map((transfer) =>
+                        transfer.id === update.id
+                            ? applyTransferUpdate(transfer, update)
+                            : transfer,
+                    ),
+                };
+            });
+
+            if (
+                update.status === "complete" &&
+                !completedTransferIdsRef.current.has(update.id)
+            ) {
+                completedTransferIdsRef.current.add(update.id);
+                if (nextTransferSnapshot) {
+                    setCompletedTransfers((currentTransfers) =>
+                        upsertTransfer(
+                            currentTransfers,
+                            nextTransferSnapshot,
+                        ),
+                    );
+                }
+            }
+        };
+
+        const unsubscribe = transmit.onTransferUpdate(handleTransferUpdate);
+        recoveryHydrationPromiseRef.current ??=
+            transmit.listRecoverableTransfers();
+        void recoveryHydrationPromiseRef.current
+            .then((response) => {
+                if (disposed || recoveryHydratedRef.current) {
                     return;
                 }
+                recoveryHydratedRef.current = true;
 
-                const transferSnapshot = transferSnapshotsRef.current.get(
-                    update.id,
+                const recoveredTransfers = response.items.map(
+                    createHydratedTransfer,
                 );
-                const nextTransferSnapshot = transferSnapshot
-                    ? applyTransferUpdate(transferSnapshot, update)
-                    : null;
-
-                if (nextTransferSnapshot) {
-                    transferSnapshotsRef.current.set(
-                        update.id,
-                        nextTransferSnapshot,
-                    );
-                }
-
-                setTransferQueue((currentQueue) => {
-                    const hasTransfer = currentQueue.items.some(
-                        (transfer) => transfer.id === update.id,
-                    );
-
-                    if (!hasTransfer) {
-                        return currentQueue;
-                    }
-
-                    return {
-                        ...currentQueue,
-                        items: currentQueue.items.map((transfer) => {
-                            if (transfer.id !== update.id) {
-                                return transfer;
-                            }
-
-                            return applyTransferUpdate(transfer, update);
-                        }),
-                    };
+                recoveredTransfers.forEach((transfer) => {
+                    knownTransferIdsRef.current.add(transfer.id);
+                    removedTransferIdsRef.current.delete(transfer.id);
+                    completedTransferIdsRef.current.delete(transfer.id);
+                    transferSnapshotsRef.current.set(transfer.id, transfer);
                 });
 
-                if (
-                    update.status === "complete" &&
-                    !completedTransferIdsRef.current.has(update.id)
-                ) {
-                    completedTransferIdsRef.current.add(update.id);
-                    if (nextTransferSnapshot) {
-                        setCompletedTransfers((currentTransfers) =>
-                            upsertTransfer(
-                                currentTransfers,
-                                nextTransferSnapshot,
-                            ),
-                        );
-                    }
+                if (recoveredTransfers.length > 0) {
+                    setTransferQueue((currentQueue) => ({
+                        ...currentQueue,
+                        items: recoveredTransfers.reduce(
+                            (items, transfer) =>
+                                upsertTransfer(items, transfer),
+                            currentQueue.items,
+                        ),
+                    }));
+                    setShowQueue(true);
                 }
 
-                if (
-                    update.status === "complete" ||
-                    update.status === "failed" ||
-                    update.status === "canceled"
-                ) {
-                    void window.transmit
-                        ?.listTransferHistory()
-                        .then((entries) => setHistoryEntries(entries))
-                        .catch((error) =>
-                            console.log("刷新传输历史失败", error),
-                        );
+                recoveredTransfers.forEach((transfer) => {
+                    const pendingUpdate =
+                        pendingTransferUpdatesRef.current.get(transfer.id);
+                    if (!pendingUpdate) {
+                        return;
+                    }
+                    pendingTransferUpdatesRef.current.delete(transfer.id);
+                    handleTransferUpdate(pendingUpdate);
+                });
+
+                pendingTransferUpdatesRef.current.forEach((update, id) => {
+                    if (
+                        !knownTransferIdsRef.current.has(id) &&
+                        isTerminalTransferStatus(update.status)
+                    ) {
+                        pendingTransferUpdatesRef.current.delete(id);
+                    }
+                });
+            })
+            .catch((error) => {
+                if (disposed) {
+                    return;
                 }
-            },
-        );
+                console.log("读取可恢复传输失败", error);
+                setShowQueue(true);
+                setTransferQueueError("无法读取上次未完成的传输任务");
+            });
 
         return () => {
-            unsubscribe?.();
+            disposed = true;
+            unsubscribe();
         };
     }, []);
 
-    function removeTransfer(target: TransferControlTarget) {
-        const transferIds = new Set(
-            Array.isArray(target) ? target : [target],
-        );
+    function setTransfersRecovering(
+        transferIds: string[],
+        isRecovering: boolean,
+    ) {
+        if (transferIds.length === 0) {
+            return;
+        }
+        const ids = new Set(transferIds);
         transferIds.forEach((transferId) => {
+            const transfer = transferSnapshotsRef.current.get(transferId);
+            if (!transfer) {
+                return;
+            }
+            transferSnapshotsRef.current.set(transferId, {
+                ...transfer,
+                isRecovering,
+            });
+        });
+        setTransferQueue((currentQueue) => ({
+            ...currentQueue,
+            items: currentQueue.items.map((transfer) =>
+                ids.has(transfer.id)
+                    ? {
+                          ...transfer,
+                          isRecovering,
+                      }
+                    : transfer,
+            ),
+        }));
+    }
+
+    function setTransfersDiscarding(
+        transferIds: string[],
+        isDiscarding: boolean,
+    ) {
+        if (transferIds.length === 0) {
+            return;
+        }
+        const ids = new Set(transferIds);
+        transferIds.forEach((transferId) => {
+            const transfer = transferSnapshotsRef.current.get(transferId);
+            if (!transfer) {
+                return;
+            }
+            transferSnapshotsRef.current.set(transferId, {
+                ...transfer,
+                isDiscarding,
+            });
+        });
+        setTransferQueue((currentQueue) => ({
+            ...currentQueue,
+            items: currentQueue.items.map((transfer) =>
+                ids.has(transfer.id)
+                    ? {
+                          ...transfer,
+                          isDiscarding,
+                      }
+                    : transfer,
+            ),
+        }));
+    }
+
+    function removeTransfersLocally(transferIds: Iterable<string>) {
+        const ids = new Set(transferIds);
+        if (ids.size === 0) {
+            return;
+        }
+
+        ids.forEach((transferId) => {
             removedTransferIdsRef.current.add(transferId);
             transferSnapshotsRef.current.delete(transferId);
+            pendingTransferUpdatesRef.current.delete(transferId);
         });
         setCompletedTransfers((currentTransfers) =>
-            currentTransfers.filter(
-                (transfer) => !transferIds.has(transfer.id),
-            ),
+            currentTransfers.filter((transfer) => !ids.has(transfer.id)),
         );
         setTransferQueue((currentQueue) =>
-            removeTransferFromQueue(currentQueue, transferIds),
+            removeTransferFromQueue(currentQueue, ids),
         );
+    }
+
+    async function removeTransfer(target: TransferControlTarget) {
+        const transferIds = getTransferIds(target);
+        const allInterruptedIds = transferIds.filter(
+            (transferId) =>
+                transferSnapshotsRef.current.get(transferId)?.status ===
+                "interrupted",
+        );
+        const interruptedIds = allInterruptedIds.filter(
+            (transferId) =>
+                !discardingTransferIdsRef.current.has(transferId),
+        );
+        const interruptedIdSet = new Set(allInterruptedIds);
+        removeTransfersLocally(
+            transferIds.filter(
+                (transferId) => !interruptedIdSet.has(transferId),
+            ),
+        );
+
+        if (interruptedIds.length === 0) {
+            return;
+        }
+
+        interruptedIds.forEach((transferId) =>
+            discardingTransferIdsRef.current.add(transferId),
+        );
+        setTransfersDiscarding(interruptedIds, true);
+        setTransferQueueError(null);
+        setShowQueue(true);
+        try {
+            const response = await window.transmit?.discardRecoverableTransfers(
+                { ids: interruptedIds },
+            );
+            if (!response?.ok) {
+                setTransfersDiscarding(interruptedIds, false);
+                setTransferQueueError(
+                    response?.message ?? "移除待恢复任务失败",
+                );
+                return;
+            }
+            removeTransfersLocally(interruptedIds);
+        } catch (error) {
+            console.log("移除待恢复任务失败", error);
+            setTransfersDiscarding(interruptedIds, false);
+            setTransferQueueError("移除待恢复任务失败");
+        } finally {
+            interruptedIds.forEach((transferId) =>
+                discardingTransferIdsRef.current.delete(transferId),
+            );
+        }
     }
 
     function appendPickedFiles(files: PickedFile[]) {
@@ -565,16 +858,124 @@ function App() {
     }
 
     async function resumeTransfer(target: TransferControlTarget) {
-        try {
-            const response = await window.transmit?.resumeTransfer(
-                createTransferControlRequest(target),
+        const transmit = window.transmit;
+        if (!transmit) {
+            return;
+        }
+
+        const transferIds = getTransferIds(target);
+        const allInterruptedIds = transferIds.filter(
+            (transferId) =>
+                transferSnapshotsRef.current.get(transferId)?.status ===
+                "interrupted",
+        );
+        const interruptedIds = allInterruptedIds.filter(
+            (transferId) =>
+                transferSnapshotsRef.current.get(transferId)?.retryable !==
+                    false &&
+                !recoveringTransferIdsRef.current.has(transferId) &&
+                !discardingTransferIdsRef.current.has(transferId),
+        );
+        const interruptedIdSet = new Set(allInterruptedIds);
+        const liveIds = transferIds.filter(
+            (transferId) =>
+                !interruptedIdSet.has(transferId) &&
+                !recoveringTransferIdsRef.current.has(transferId) &&
+                transferSnapshotsRef.current.get(transferId)?.status ===
+                    "paused",
+        );
+        setTransferQueueError(null);
+        setShowQueue(true);
+
+        const operations: Promise<string | null>[] = [];
+        if (liveIds.length > 0) {
+            operations.push(
+                transmit
+                    .resumeTransfer(createTransferControlRequest(liveIds))
+                    .then((response) =>
+                        response.ok
+                            ? null
+                            : (response.message ?? "继续传输失败"),
+                    )
+                    .catch((error) => {
+                        console.log("继续传输失败", error);
+                        return "继续传输失败";
+                    }),
             );
-            if (!response?.ok) {
-                setTransferQueueError(response?.message ?? "继续传输失败");
-            }
-        } catch (error) {
-            console.log("继续传输失败", error);
-            setTransferQueueError("继续传输失败");
+        }
+
+        if (interruptedIds.length > 0) {
+            const recoveryAttempt = Symbol("transfer-recovery");
+            interruptedIds.forEach((transferId) =>
+                recoveringTransferIdsRef.current.set(
+                    transferId,
+                    recoveryAttempt,
+                ),
+            );
+            setTransfersRecovering(interruptedIds, true);
+            operations.push(
+                transmit
+                    .recoverTransfers({ ids: interruptedIds })
+                    .then((response) => {
+                        if (response.ok) {
+                            return null;
+                        }
+                        const stalledIds = interruptedIds.filter(
+                            (transferId) =>
+                                recoveringTransferIdsRef.current.get(
+                                    transferId,
+                                ) === recoveryAttempt &&
+                                transferSnapshotsRef.current.get(transferId)
+                                    ?.status === "interrupted",
+                        );
+                        stalledIds.forEach((transferId) =>
+                            recoveringTransferIdsRef.current.delete(
+                                transferId,
+                            ),
+                        );
+                        setTransfersRecovering(stalledIds, false);
+                        return response.message ?? "恢复传输失败";
+                    })
+                    .catch((error) => {
+                        console.log("恢复传输失败", error);
+                        const stalledIds = interruptedIds.filter(
+                            (transferId) =>
+                                recoveringTransferIdsRef.current.get(
+                                    transferId,
+                                ) === recoveryAttempt &&
+                                transferSnapshotsRef.current.get(transferId)
+                                    ?.status === "interrupted",
+                        );
+                        stalledIds.forEach((transferId) =>
+                            recoveringTransferIdsRef.current.delete(
+                                transferId,
+                            ),
+                        );
+                        setTransfersRecovering(stalledIds, false);
+                        return "恢复传输失败";
+                    })
+                    .finally(() => {
+                        const pendingIds = interruptedIds.filter(
+                            (transferId) =>
+                                recoveringTransferIdsRef.current.get(
+                                    transferId,
+                                ) === recoveryAttempt,
+                        );
+                        pendingIds.forEach((transferId) =>
+                            recoveringTransferIdsRef.current.delete(
+                                transferId,
+                            ),
+                        );
+                        setTransfersRecovering(pendingIds, false);
+                    }),
+            );
+        }
+
+        const errors = (await Promise.all(operations)).filter(
+            (message): message is string => Boolean(message),
+        );
+        if (errors.length > 0) {
+            setTransferQueueError([...new Set(errors)].join("；"));
         }
     }
 
@@ -737,6 +1138,7 @@ function App() {
             identityFile: device.identityFile,
             hostKeyFingerprint: device.hostKeyFingerprint,
             dest: device.dest,
+            verification: verificationMode,
             files: pickedFiles.map((file) => ({
                 id: file.id,
                 name: file.name,
@@ -746,6 +1148,7 @@ function App() {
                 relativePath: file.relativePath,
                 folderGroupId: file.folderGroupId,
                 folderName: file.folderName,
+                modifiedAt: file.modifiedAt,
             })),
         };
         void window.transmit
@@ -772,7 +1175,11 @@ function App() {
         }
 
         setTransferQueueError(null);
-        const nextTransfers: TransferItemData[] = request.files.map((file) => ({
+        const verifiedRequest: DownloadFilesRequest = {
+            ...request,
+            verification: verificationMode,
+        };
+        const nextTransfers: TransferItemData[] = verifiedRequest.files.map((file) => ({
             id: file.id,
             fileName: file.relativePath ?? file.name,
             size: formatSize(file.size),
@@ -784,10 +1191,10 @@ function App() {
             color: "blue",
             transferredBytes: 0,
             speedBytesPerSecond: 0,
-            targetId: request.targetId,
-            targetName: request.targetName,
-            targetHost: request.host,
-            targetDest: request.localDirectory,
+            targetId: verifiedRequest.targetId,
+            targetName: verifiedRequest.targetName,
+            targetHost: verifiedRequest.host,
+            targetDest: verifiedRequest.localDirectory,
             direction: "receive",
             folderGroupId: file.folderGroupId,
             folderName: file.folderName,
@@ -803,7 +1210,7 @@ function App() {
         }));
 
         void window.transmit
-            .downloadFiles(request)
+            .downloadFiles(verifiedRequest)
             .then((response) => {
                 if (!response.ok) {
                     setShowQueue(true);
@@ -1060,6 +1467,23 @@ function App() {
                             errorMessage={historyError}
                             onRefresh={() => void refreshHistory()}
                             onClear={() => void handleClearHistory()}
+                            onOpenLogs={() =>
+                                void window.transmit
+                                    ?.openDiagnosticLogs()
+                                    .then((response) => {
+                                        if (!response.ok) {
+                                            showNotice(
+                                                response.message ??
+                                                    "无法打开日志目录",
+                                                "error",
+                                            );
+                                        }
+                                    })
+                                    .catch((error) => {
+                                        console.log("打开日志目录失败", error);
+                                        showNotice("无法打开日志目录", "error");
+                                    })
+                            }
                         />
                     )}
 
@@ -1080,6 +1504,8 @@ function App() {
                         onOpenLocation={(localPath) =>
                             void openLocalPath(localPath)
                         }
+                        verificationMode={verificationMode}
+                        onVerificationModeChange={setVerificationMode}
                     />
                 </div>
                 {sshImportCandidates && (

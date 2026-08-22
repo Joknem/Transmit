@@ -13,10 +13,12 @@ import type {
     CreateTargetResponse,
     DeleteTargetRequest,
     DeleteTargetResponse,
+    DiscardRecoverableTransfersRequest,
     DownloadFilesRequest,
     DownloadFilesResponse,
     InspectDroppedPathsRequest,
     InspectDroppedPathsResponse,
+    ListRecoverableTransfersResponse,
     OpenLocalPathRequest,
     OpenLocalPathResponse,
     PickedFilePayload,
@@ -24,6 +26,7 @@ import type {
     PickSshIdentityResponse,
     PrepareRemoteDownloadRequest,
     PrepareRemoteDownloadResponse,
+    RecoverTransfersRequest,
     SendFilesRequest,
     SendFilesResponse,
     SshAuthenticationRequest,
@@ -37,7 +40,7 @@ import type {
 } from "./ipc.js";
 
 contextBridge.exposeInMainWorld("transmit", {
-    version: "0.1.1",
+    version: "0.2.0",
     platform: process.platform,
     listTargets: () => ipcRenderer.invoke("targets:list"),
     checkTargets: () => ipcRenderer.invoke("targets:check"),
@@ -87,6 +90,8 @@ contextBridge.exposeInMainWorld("transmit", {
         request: OpenLocalPathRequest,
     ): Promise<OpenLocalPathResponse> =>
         ipcRenderer.invoke("local-path:open", request),
+    openDiagnosticLogs: (): Promise<OpenLocalPathResponse> =>
+        ipcRenderer.invoke("diagnostics:open-log-directory"),
     downloadFiles: (
         request: DownloadFilesRequest,
     ): Promise<DownloadFilesResponse> =>
@@ -103,6 +108,16 @@ contextBridge.exposeInMainWorld("transmit", {
         request: TransferControlRequest,
     ): Promise<TransferControlResponse> =>
         ipcRenderer.invoke("transfer:cancel", request),
+    listRecoverableTransfers: (): Promise<ListRecoverableTransfersResponse> =>
+        ipcRenderer.invoke("transfer:list-recoverable"),
+    recoverTransfers: (
+        request: RecoverTransfersRequest,
+    ): Promise<TransferControlResponse> =>
+        ipcRenderer.invoke("transfer:recover", request),
+    discardRecoverableTransfers: (
+        request: DiscardRecoverableTransfersRequest,
+    ): Promise<TransferControlResponse> =>
+        ipcRenderer.invoke("transfer:discard-recoverable", request),
     listTransferHistory: (): Promise<TransferHistoryItem[]> =>
         ipcRenderer.invoke("history:list"),
     clearTransferHistory: (): Promise<ClearTransferHistoryResponse> =>

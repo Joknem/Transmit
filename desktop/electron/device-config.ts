@@ -3,6 +3,13 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+    getDurableJsonPaths,
+    readDurableJson,
+    writeDurableJson,
+    type DurableJsonFallbackReason,
+    type DurableJsonOptions,
+} from "./durable-json.js";
 import type { TargetSource, TargetType } from "./ipc.js";
 
 export const DEVICE_CONFIG_VERSION = 1;
@@ -27,17 +34,30 @@ export type DeviceConfig = {
     targets: TargetConfigRecord[];
 };
 
-type LegacyTargetConfig = {
-    type?: TargetType;
-    host?: string;
-    port?: number;
-    dest?: string;
-};
+const CONFIG_KEYS = new Set(["version", "defaultTargetId", "targets"]);
+const TARGET_KEYS = new Set([
+    "id",
+    "name",
+    "type",
+    "host",
+    "port",
+    "username",
+    "destination",
+    "identityFile",
+    "hostKeyFingerprint",
+    "source",
+    "sshAlias",
+]);
 
-type LegacyDeviceConfig = {
-    default_target?: string;
-    targets?: Record<string, LegacyTargetConfig>;
-};
+let mutationQueue: Promise<unknown> = Promise.resolve();
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowedKeys: Set<string>) {
+    return Object.keys(value).every((key) => allowedKeys.has(key));
+}
 
 function isTargetType(value: unknown): value is TargetType {
     return value === "pc" || value === "nas" || value === "smartphone";
@@ -47,41 +67,68 @@ function isTargetSource(value: unknown): value is TargetSource {
     return value === "manual" || value === "ssh-import";
 }
 
-function optionalString(value: unknown) {
+function strictString(value: unknown) {
+    return typeof value === "string" && value.length > 0 && value === value.trim()
+        ? value
+        : null;
+}
+
+function legacyString(value: unknown) {
     return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function optionalPort(value: unknown) {
-    return Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 65535
-        ? Number(value)
-        : undefined;
+function strictOptionalString(
+    target: Record<string, unknown>,
+    key: string,
+): string | null | undefined {
+    return key in target ? strictString(target[key]) : undefined;
 }
 
-function normalizeTarget(value: unknown): TargetConfigRecord | null {
-    if (!value || typeof value !== "object") {
+function validPort(value: unknown) {
+    return Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 65535;
+}
+
+function decodeTarget(value: unknown): TargetConfigRecord | null {
+    if (!isPlainRecord(value) || !hasOnlyKeys(value, TARGET_KEYS)) {
         return null;
     }
 
-    const target = value as Record<string, unknown>;
-    const name = optionalString(target.name);
-    const host = optionalString(target.host);
-    const port = optionalPort(target.port);
-    const username = optionalString(target.username);
-    const destination = optionalString(target.destination);
-    const identityFile = optionalString(target.identityFile);
-    const hostKeyFingerprint = optionalString(target.hostKeyFingerprint);
-    const sshAlias = optionalString(target.sshAlias);
-    if (!name || !host) {
+    const id = strictString(value.id);
+    const name = strictString(value.name);
+    const host = strictString(value.host);
+    if (!id || !name || !host || !isTargetType(value.type) || !isTargetSource(value.source)) {
+        return null;
+    }
+
+    if ("port" in value && !validPort(value.port)) {
+        return null;
+    }
+
+    const username = strictOptionalString(value, "username");
+    const destination = strictOptionalString(value, "destination");
+    const identityFile = strictOptionalString(value, "identityFile");
+    const hostKeyFingerprint = strictOptionalString(
+        value,
+        "hostKeyFingerprint",
+    );
+    const sshAlias = strictOptionalString(value, "sshAlias");
+    if (
+        username === null ||
+        destination === null ||
+        identityFile === null ||
+        hostKeyFingerprint === null ||
+        sshAlias === null
+    ) {
         return null;
     }
 
     return {
-        id: optionalString(target.id) ?? crypto.randomUUID(),
+        id,
         name,
+        type: value.type,
         host,
-        type: isTargetType(target.type) ? target.type : "pc",
-        source: isTargetSource(target.source) ? target.source : "manual",
-        ...(port === undefined ? {} : { port }),
+        source: value.source,
+        ...("port" in value ? { port: Number(value.port) } : {}),
         ...(username ? { username } : {}),
         ...(destination ? { destination } : {}),
         ...(identityFile ? { identityFile } : {}),
@@ -90,145 +137,207 @@ function normalizeTarget(value: unknown): TargetConfigRecord | null {
     };
 }
 
-function normalizeVersionedConfig(value: unknown): DeviceConfig | null {
-    if (!value || typeof value !== "object") {
+function decodeVersionedConfig(value: unknown): DeviceConfig | null {
+    if (!isPlainRecord(value) || !hasOnlyKeys(value, CONFIG_KEYS)) {
+        return null;
+    }
+    if (value.version !== DEVICE_CONFIG_VERSION || !Array.isArray(value.targets)) {
         return null;
     }
 
-    const config = value as Record<string, unknown>;
-    if (config.version !== DEVICE_CONFIG_VERSION || !Array.isArray(config.targets)) {
-        return null;
+    const targets: TargetConfigRecord[] = [];
+    const targetIds = new Set<string>();
+    const targetNames = new Set<string>();
+    for (const rawTarget of value.targets) {
+        const target = decodeTarget(rawTarget);
+        if (!target) {
+            return null;
+        }
+        const normalizedName = target.name.toLowerCase();
+        if (targetIds.has(target.id) || targetNames.has(normalizedName)) {
+            return null;
+        }
+        targetIds.add(target.id);
+        targetNames.add(normalizedName);
+        targets.push(target);
     }
 
-    const targets = config.targets
-        .map(normalizeTarget)
-        .filter((target): target is TargetConfigRecord => target !== null);
-    const targetIds = new Set(targets.map((target) => target.id));
-    const defaultTargetId = optionalString(config.defaultTargetId);
+    const defaultTargetId = strictOptionalString(value, "defaultTargetId");
+    if (
+        defaultTargetId === null ||
+        (defaultTargetId !== undefined && !targetIds.has(defaultTargetId))
+    ) {
+        return null;
+    }
 
     return {
         version: DEVICE_CONFIG_VERSION,
         targets,
-        ...(defaultTargetId && targetIds.has(defaultTargetId)
-            ? { defaultTargetId }
-            : {}),
+        ...(defaultTargetId ? { defaultTargetId } : {}),
     };
 }
 
 function migrateLegacyConfig(value: unknown): DeviceConfig | null {
-    if (!value || typeof value !== "object") {
+    if (!isPlainRecord(value) || !isPlainRecord(value.targets)) {
         return null;
     }
 
-    const legacy = value as LegacyDeviceConfig;
-    if (!legacy.targets || Array.isArray(legacy.targets)) {
-        return null;
+    const targets: TargetConfigRecord[] = [];
+    const targetNames = new Set<string>();
+    for (const [rawName, rawTarget] of Object.entries(value.targets)) {
+        if (!isPlainRecord(rawTarget)) {
+            return null;
+        }
+
+        const name = rawName.trim();
+        const host = legacyString(rawTarget.host);
+        const destination = legacyString(rawTarget.dest);
+        if (!name || !host) {
+            return null;
+        }
+        if ("port" in rawTarget && !validPort(rawTarget.port)) {
+            return null;
+        }
+        if ("type" in rawTarget && !isTargetType(rawTarget.type)) {
+            return null;
+        }
+        if ("dest" in rawTarget && destination === undefined) {
+            return null;
+        }
+
+        const normalizedName = name.toLowerCase();
+        if (targetNames.has(normalizedName)) {
+            return null;
+        }
+        targetNames.add(normalizedName);
+        targets.push({
+            id: crypto.randomUUID(),
+            name,
+            host,
+            type: isTargetType(rawTarget.type) ? rawTarget.type : "pc",
+            source: "manual",
+            ...("port" in rawTarget ? { port: Number(rawTarget.port) } : {}),
+            ...(destination ? { destination } : {}),
+        });
     }
 
-    const targets = Object.entries(legacy.targets).flatMap(
-        ([name, target]): TargetConfigRecord[] => {
-            const host = optionalString(target.host);
-            const port = optionalPort(target.port);
-            const destination = optionalString(target.dest);
-            if (!name.trim() || !host) {
-                return [];
-            }
-
-            return [
-                {
-                    id: crypto.randomUUID(),
-                    name: name.trim(),
-                    host,
-                    type: isTargetType(target.type) ? target.type : "pc",
-                    source: "manual",
-                    ...(port === undefined ? {} : { port }),
-                    ...(destination ? { destination } : {}),
-                },
-            ];
-        },
-    );
-    const defaultTarget = targets.find(
-        (target) => target.name === legacy.default_target,
-    );
+    let defaultTargetId: string | undefined;
+    if ("default_target" in value) {
+        const defaultTargetName = legacyString(value.default_target);
+        if (!defaultTargetName) {
+            return null;
+        }
+        defaultTargetId = targets.find(
+            (target) => target.name === defaultTargetName,
+        )?.id;
+        if (!defaultTargetId) {
+            return null;
+        }
+    }
 
     return {
         version: DEVICE_CONFIG_VERSION,
         targets,
-        ...(defaultTarget ? { defaultTargetId: defaultTarget.id } : {}),
+        ...(defaultTargetId ? { defaultTargetId } : {}),
     };
+}
+
+function decodeConfig(value: unknown) {
+    const current = decodeVersionedConfig(value);
+    if (current) {
+        return { value: current };
+    }
+
+    const migrated = migrateLegacyConfig(value);
+    return migrated ? { value: migrated, rewrite: true } : null;
 }
 
 export function getDeviceConfigPath() {
     return path.join(app.getPath("userData"), "config.json");
 }
 
+export function getDeviceConfigBackupPath() {
+    return getDurableJsonPaths(getDeviceConfigPath()).backupPath;
+}
+
+export function getDeviceConfigRecoveryDirectory() {
+    return getDurableJsonPaths(getDeviceConfigPath()).recoveryDirectory;
+}
+
 export function getLegacyDeviceConfigPath() {
     return path.join(os.homedir(), ".config", "transmit", "config.json");
 }
 
-async function writeJsonAtomically(filePath: string, value: unknown) {
-    const directoryPath = path.dirname(filePath);
-    const temporaryPath = path.join(
-        directoryPath,
-        `.${path.basename(filePath)}.${process.pid}-${crypto.randomUUID()}.tmp`,
-    );
-    let committed = false;
-
-    await fs.mkdir(directoryPath, { recursive: true });
+async function readLegacyConfig() {
     try {
-        await fs.writeFile(
-            temporaryPath,
-            `${JSON.stringify(value, null, 4)}\n`,
-            { encoding: "utf-8", flag: "wx" },
-        );
-        await fs.rename(temporaryPath, filePath);
-        committed = true;
-    } finally {
-        if (!committed) {
-            await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-        }
-    }
-}
-
-export async function writeDeviceConfig(config: DeviceConfig) {
-    const configPath = getDeviceConfigPath();
-    await writeJsonAtomically(configPath, config);
-}
-
-async function readJsonFile(filePath: string) {
-    try {
-        return JSON.parse(await fs.readFile(filePath, "utf-8")) as unknown;
+        const value = JSON.parse(
+            await fs.readFile(getLegacyDeviceConfigPath(), "utf-8"),
+        ) as unknown;
+        return migrateLegacyConfig(value);
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            return undefined;
+            return null;
         }
-        throw error;
+        return null;
     }
 }
 
-export async function readDeviceConfig(): Promise<DeviceConfig> {
-    const configPath = getDeviceConfigPath();
-    const currentValue = await readJsonFile(configPath);
-    if (currentValue !== undefined) {
-        const normalized = normalizeVersionedConfig(currentValue);
-        if (normalized) {
-            return normalized;
+async function createDefaultConfig(reason: DurableJsonFallbackReason) {
+    if (reason === "missing") {
+        const migrated = await readLegacyConfig();
+        if (migrated) {
+            return migrated;
         }
-
-        const migrated = migrateLegacyConfig(currentValue);
-        if (!migrated) {
-            throw new Error(`设备配置格式无效：${configPath}`);
-        }
-        await writeDeviceConfig(migrated);
-        return migrated;
     }
 
-    const legacyValue = await readJsonFile(getLegacyDeviceConfigPath());
-    const migrated = migrateLegacyConfig(legacyValue);
-    const config: DeviceConfig = migrated ?? {
+    return {
         version: DEVICE_CONFIG_VERSION,
         targets: [],
+    } satisfies DeviceConfig;
+}
+
+function getDeviceConfigOptions(): DurableJsonOptions<DeviceConfig> {
+    return {
+        primaryPath: getDeviceConfigPath(),
+        label: "设备配置",
+        decode: decodeConfig,
+        createDefault: createDefaultConfig,
     };
-    await writeDeviceConfig(config);
-    return config;
+}
+
+async function readDeviceConfigNow() {
+    return readDurableJson(getDeviceConfigOptions());
+}
+
+async function writeDeviceConfigNow(config: DeviceConfig) {
+    await writeDurableJson(getDeviceConfigOptions(), config);
+}
+
+function enqueueConfigOperation<T>(operation: () => Promise<T>) {
+    const nextOperation = mutationQueue.then(operation, operation);
+    mutationQueue = nextOperation.catch(() => undefined);
+    return nextOperation;
+}
+
+export function readDeviceConfig(): Promise<DeviceConfig> {
+    return enqueueConfigOperation(readDeviceConfigNow);
+}
+
+export function writeDeviceConfig(config: DeviceConfig) {
+    return enqueueConfigOperation(() => writeDeviceConfigNow(config));
+}
+
+export function mutateDeviceConfig<T>(
+    mutation: (config: DeviceConfig) => T | Promise<T>,
+) {
+    return enqueueConfigOperation(async () => {
+        const config = await readDeviceConfigNow();
+        const result = await mutation(config);
+        await writeDeviceConfigNow(config);
+        return result;
+    });
+}
+
+export async function flushDeviceConfig() {
+    await mutationQueue;
 }

@@ -116,6 +116,7 @@ export async function expandRemoteDownloadRoots({
                     name: root.name,
                     size: root.size,
                     path: root.path,
+                    modifiedAt: root.modifiedAt,
                 });
             }
             continue;
@@ -201,6 +202,7 @@ export async function expandRemoteDownloadRoots({
                     name: child.name,
                     size: child.size,
                     path: childPath,
+                    modifiedAt: child.modifiedAt,
                     relativePath: childRelativePath,
                     folderGroupId,
                     folderName,

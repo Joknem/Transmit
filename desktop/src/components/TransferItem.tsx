@@ -3,6 +3,7 @@ import {
     AlertTriangle,
     Check,
     FolderOpen,
+    LoaderCircle,
     Pause,
     Play,
     X,
@@ -28,9 +29,12 @@ export type TransferItemData = {
     targetHost: string;
     targetDest?: string;
     errorMessage?: string;
+    retryable?: boolean;
     direction: "send" | "receive";
     folderGroupId?: string;
     folderName?: string;
+    isRecovering?: boolean;
+    isDiscarding?: boolean;
 };
 
 type TransferItemProps = {
@@ -55,25 +59,56 @@ export function TransferItem({
     const isFailed = transfer.status === "failed";
     const isCanceled = transfer.status === "canceled";
     const isPaused = transfer.status === "paused";
-    const progressDetail =
-        transfer.status === "waiting" || isComplete
-            ? transfer.speed
-            : `${transfer.progress}% · ${transfer.speed}`;
-    const statusText = {
-        waiting: "等待中",
-        running: "传输中",
-        paused: "已暂停",
-        complete: "已完成",
-        failed: "失败待处理",
-        canceled: "已取消",
-    }[transfer.status];
+    const isInterrupted = transfer.status === "interrupted";
+    const isVerifying = transfer.status === "verifying";
+    const isRecovering = Boolean(transfer.isRecovering);
+    const isDiscarding = Boolean(transfer.isDiscarding);
+    const canRecover = transfer.retryable !== false;
+    const hasStatusMessage =
+        Boolean(transfer.errorMessage) && (isFailed || isInterrupted);
+    let progressDetail = `${transfer.progress}% · ${transfer.speed}`;
+    if (isDiscarding) {
+        progressDetail = `${transfer.progress}% · 正在清理恢复记录`;
+    } else if (isRecovering) {
+        progressDetail = `${transfer.progress}% · 正在准备恢复`;
+    } else if (isInterrupted) {
+        progressDetail = canRecover
+            ? `${transfer.progress}% · 可从此处继续`
+            : `${transfer.progress}% · 无法从断点继续`;
+    } else if (isVerifying) {
+        progressDetail = `${transfer.progress}% · 正在校验文件`;
+    } else if (transfer.status === "waiting" || isComplete) {
+        progressDetail = transfer.speed;
+    }
+    const statusText = isDiscarding
+        ? "移除中"
+        : isRecovering
+          ? "恢复中"
+          : isInterrupted && !canRecover
+            ? "无法恢复"
+            : ({
+                  waiting: "等待中",
+                  running: "传输中",
+                  verifying: "校验中",
+                  interrupted: "待恢复",
+                  paused: "已暂停",
+                  complete: "已完成",
+                  failed: "失败待处理",
+                  canceled: "已取消",
+              }[transfer.status]);
     const directionText =
         transfer.direction === "receive"
             ? `从 ${transfer.targetName} 接收`
             : `发送到 ${transfer.targetName}`;
 
     return (
-        <article className={`transfer-item ${transfer.status}`}>
+        <article
+            className={`transfer-item ${transfer.status}${
+                isRecovering ? " is-recovering" : ""
+            }${
+                isDiscarding ? " is-discarding" : ""
+            }`}
+        >
             <span className={`file-icon ${transfer.color}`}>
                 <Icon size={24} strokeWidth={2} />
             </span>
@@ -84,10 +119,16 @@ export function TransferItem({
                         {transfer.fileName}
                     </strong>
                     <span
-                        className={isFailed ? "file-error-message" : undefined}
+                        className={
+                            isFailed
+                                ? "file-error-message"
+                                : isInterrupted && transfer.errorMessage
+                                  ? "file-recovery-message"
+                                  : undefined
+                        }
                         title={transfer.errorMessage}
                     >
-                        {isFailed && transfer.errorMessage
+                        {hasStatusMessage
                             ? transfer.errorMessage
                             : `${transfer.size} · ${directionText}`}
                     </span>
@@ -112,7 +153,18 @@ export function TransferItem({
                     {progressDetail}
                 </span>
                 <div className="row-actions">
-                    {isComplete ? (
+                    {isDiscarding ? (
+                        <span
+                            className="recovery-indicator discarding-indicator"
+                            role="status"
+                            aria-label="正在移除恢复任务"
+                        >
+                            <LoaderCircle
+                                className="recovery-spinner"
+                                size={18}
+                            />
+                        </span>
+                    ) : isComplete ? (
                         <>
                             {transfer.direction === "receive" &&
                                 transfer.targetDest && (
@@ -133,6 +185,40 @@ export function TransferItem({
                             <span className="complete-mark" aria-label="已完成">
                                 <Check size={19} />
                             </span>
+                        </>
+                    ) : isRecovering ? (
+                        <span
+                            className="recovery-indicator"
+                            role="status"
+                            aria-label="正在恢复传输"
+                        >
+                            <LoaderCircle
+                                className="recovery-spinner"
+                                size={18}
+                            />
+                        </span>
+                    ) : isInterrupted ? (
+                        <>
+                            {canRecover && (
+                                <button
+                                    className="round-button"
+                                    type="button"
+                                    aria-label="继续中断的传输"
+                                    title="从上次进度继续"
+                                    onClick={() => onResume(transfer.id)}
+                                >
+                                    <Play size={17} />
+                                </button>
+                            )}
+                            <button
+                                className="round-button danger"
+                                type="button"
+                                aria-label="移除中断任务"
+                                title="移除中断任务"
+                                onClick={() => onRemove(transfer.id)}
+                            >
+                                <X size={18} />
+                            </button>
                         </>
                     ) : isFailed || isCanceled ? (
                         <>

@@ -4,6 +4,7 @@ import {
     ArrowUpRight,
     CheckCircle2,
     Clock3,
+    FolderOpen,
     History,
     RotateCw,
     Trash2,
@@ -18,6 +19,7 @@ type HistoryPanelProps = {
     errorMessage: string | null;
     onRefresh: () => void;
     onClear: () => void;
+    onOpenLogs: () => void;
 };
 
 type HistoryFilter = "all" | "send" | "receive" | "complete" | "failed";
@@ -53,6 +55,7 @@ export function HistoryPanel({
     errorMessage,
     onRefresh,
     onClear,
+    onOpenLogs,
 }: HistoryPanelProps) {
     const [filter, setFilter] = useState<HistoryFilter>("all");
     const filterOptions: Array<{ id: HistoryFilter; label: string }> = [
@@ -83,6 +86,14 @@ export function HistoryPanel({
                     <h1 className="page-title">传输记录</h1>
                 </div>
                 <div className="history-actions">
+                    <button
+                        className="history-log-button"
+                        type="button"
+                        onClick={onOpenLogs}
+                    >
+                        <FolderOpen size={16} />
+                        日志
+                    </button>
                     <button
                         className="history-refresh-button"
                         type="button"

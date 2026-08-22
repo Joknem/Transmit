@@ -8,16 +8,19 @@ import type {
     CreateTargetResponse,
     DeleteTargetRequest,
     DeleteTargetResponse,
+    DiscardRecoverableTransfersRequest,
     DownloadFilesRequest,
     DownloadFilesResponse,
     InspectDroppedPathsRequest,
     InspectDroppedPathsResponse,
+    ListRecoverableTransfersResponse,
     OpenLocalPathRequest,
     OpenLocalPathResponse,
     PickSshIdentityResponse,
     PickDownloadDirectoryResponse,
     PrepareRemoteDownloadRequest,
     PrepareRemoteDownloadResponse,
+    RecoverTransfersRequest,
     SendFilesRequest,
     SendFilesResponse,
     SshAuthenticationRequest,
@@ -71,6 +74,7 @@ declare global {
             openLocalPath: (
                 request: OpenLocalPathRequest,
             ) => Promise<OpenLocalPathResponse>;
+            openDiagnosticLogs: () => Promise<OpenLocalPathResponse>;
             downloadFiles: (
                 request: DownloadFilesRequest,
             ) => Promise<DownloadFilesResponse>;
@@ -82,6 +86,14 @@ declare global {
             ) => Promise<TransferControlResponse>;
             cancelTransfer: (
                 request: TransferControlRequest,
+            ) => Promise<TransferControlResponse>;
+            listRecoverableTransfers: () =>
+                Promise<ListRecoverableTransfersResponse>;
+            recoverTransfers: (
+                request: RecoverTransfersRequest,
+            ) => Promise<TransferControlResponse>;
+            discardRecoverableTransfers: (
+                request: DiscardRecoverableTransfersRequest,
             ) => Promise<TransferControlResponse>;
             listTransferHistory: () => Promise<TransferHistoryItem[]>;
             clearTransferHistory: () => Promise<ClearTransferHistoryResponse>;

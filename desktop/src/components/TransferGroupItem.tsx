@@ -6,12 +6,16 @@ import {
     FileText,
     Folder,
     FolderOpen,
+    LoaderCircle,
     Pause,
     Play,
     X,
 } from "lucide-react";
 import { useState } from "react";
-import type { TransferFolderEntry } from "../transfer-queue-model";
+import {
+    getTransferGroupActions,
+    type TransferFolderEntry,
+} from "../transfer-queue-model";
 import { formatSize } from "./FilePicker";
 import type { TransferStatus } from "./TransferItem";
 
@@ -27,14 +31,20 @@ type TransferGroupItemProps = {
 const statusText: Record<TransferStatus, string> = {
     waiting: "等待中",
     running: "传输中",
+    verifying: "校验中",
+    interrupted: "待恢复",
     paused: "已暂停",
     complete: "已完成",
     failed: "失败待处理",
     canceled: "已取消",
 };
 
-function isActiveStatus(status: TransferStatus) {
-    return status === "waiting" || status === "running" || status === "paused";
+function isTerminalStatus(status: TransferStatus) {
+    return (
+        status === "complete" ||
+        status === "failed" ||
+        status === "canceled"
+    );
 }
 
 export function TransferGroupItem({
@@ -49,15 +59,23 @@ export function TransferGroupItem({
     const isComplete = group.status === "complete";
     const isFailed = group.status === "failed";
     const isCanceled = group.status === "canceled";
-    const isTerminal = group.children.every(
-        (child) => !isActiveStatus(child.status),
+    const isTerminal = group.children.every((child) =>
+        isTerminalStatus(child.status),
     );
-    const canPause = group.children.some(
-        (child) => child.status === "waiting" || child.status === "running",
-    );
-    const canResume = group.children.some(
-        (child) => child.status === "paused",
-    );
+    const groupActions = getTransferGroupActions(group.children);
+    const isRecovering = group.recoveringCount > 0;
+    const isDiscarding = group.discardingCount > 0;
+    const isBusy = isRecovering || isDiscarding;
+    const unrecoverableCount = group.children.filter(
+        (child) =>
+            child.status === "interrupted" && child.retryable === false,
+    ).length;
+    const recoverableInterruptedCount =
+        group.interruptedCount - unrecoverableCount;
+    const isUnrecoverable =
+        group.status === "interrupted" &&
+        group.interruptedCount > 0 &&
+        recoverableInterruptedCount === 0;
     const directionText =
         group.direction === "receive"
             ? `从 ${group.targetName} 接收`
@@ -78,6 +96,21 @@ export function TransferGroupItem({
     if (group.canceledCount > 0) {
         detailParts.push(`${group.canceledCount} 个取消`);
     }
+    if (recoverableInterruptedCount > 0) {
+        detailParts.push(`${recoverableInterruptedCount} 个待恢复`);
+    }
+    if (unrecoverableCount > 0) {
+        detailParts.push(`${unrecoverableCount} 个无法恢复`);
+    }
+    if (group.verifyingCount > 0) {
+        detailParts.push(`${group.verifyingCount} 个校验中`);
+    }
+    if (group.recoveringCount > 0) {
+        detailParts.push(`${group.recoveringCount} 个恢复中`);
+    }
+    if (group.discardingCount > 0) {
+        detailParts.push(`${group.discardingCount} 个移除中`);
+    }
     const visibleChildren = isExpanded
         ? [
               ...group.children.filter((child) => child.status === "failed"),
@@ -86,7 +119,13 @@ export function TransferGroupItem({
         : [];
 
     return (
-        <article className={`transfer-group-item ${group.status}`}>
+        <article
+            className={`transfer-group-item ${group.status}${
+                isRecovering ? " is-recovering" : ""
+            }${
+                isDiscarding ? " is-discarding" : ""
+            }`}
+        >
             <div className="transfer-group-summary">
                 <button
                     className="transfer-group-toggle"
@@ -108,9 +147,12 @@ export function TransferGroupItem({
 
                 <div className="transfer-group-content">
                     <div className="transfer-group-meta">
-                        <strong title={group.folderName}>{group.folderName}</strong>
+                        <strong title={group.folderName}>
+                            {group.folderName}
+                        </strong>
                         <span>
-                            {group.fileCount} 个文件 · {formatSize(group.totalBytes)} · {directionText}
+                            {group.fileCount} 个文件 ·{" "}
+                            {formatSize(group.totalBytes)} · {directionText}
                         </span>
                     </div>
                     <div
@@ -126,7 +168,13 @@ export function TransferGroupItem({
 
                 <div className="transfer-group-side">
                     <span className={`transfer-status ${group.status}`}>
-                        {statusText[group.status]}
+                        {isDiscarding
+                            ? "移除中"
+                            : isRecovering
+                              ? "恢复中"
+                              : isUnrecoverable
+                                ? "无法恢复"
+                                : statusText[group.status]}
                     </span>
                     <span
                         className={`transfer-group-detail ${group.status}`}
@@ -135,7 +183,26 @@ export function TransferGroupItem({
                         {detailParts.join(" · ")}
                     </span>
                     <div className="row-actions">
-                        {isTerminal ? (
+                        {isBusy ? (
+                            <span
+                                className={`recovery-indicator${
+                                    isDiscarding
+                                        ? " discarding-indicator"
+                                        : ""
+                                }`}
+                                role="status"
+                                aria-label={
+                                    isDiscarding
+                                        ? "正在移除文件夹恢复任务"
+                                        : "正在恢复文件夹传输"
+                                }
+                            >
+                                <LoaderCircle
+                                    className="recovery-spinner"
+                                    size={18}
+                                />
+                            </span>
+                        ) : isTerminal ? (
                             <>
                                 {isComplete &&
                                     group.direction === "receive" &&
@@ -191,67 +258,54 @@ export function TransferGroupItem({
                             </>
                         ) : (
                             <>
-                                {canResume ? (
+                                {groupActions.primaryAction === "pause" ? (
+                                    <button
+                                        className="round-button"
+                                        type="button"
+                                        aria-label="暂停文件夹传输"
+                                        onClick={() =>
+                                            onPause(groupActions.pauseIds)
+                                        }
+                                    >
+                                        <Pause size={17} />
+                                    </button>
+                                ) : groupActions.primaryAction === "resume" ? (
                                     <button
                                         className="round-button"
                                         type="button"
                                         aria-label="继续文件夹传输"
                                         onClick={() =>
-                                            onResume(
-                                                group.children
-                                                    .filter(
-                                                        (child) =>
-                                                            child.status ===
-                                                            "paused",
-                                                    )
-                                                    .map((child) => child.id),
-                                            )
+                                            onResume(groupActions.resumeIds)
                                         }
                                     >
                                         <Play size={17} />
                                     </button>
-                                ) : (
-                                    canPause && (
-                                        <button
-                                            className="round-button"
-                                            type="button"
-                                            aria-label="暂停文件夹传输"
-                                            onClick={() =>
-                                                onPause(
-                                                    group.children
-                                                        .filter(
-                                                            (child) =>
-                                                                child.status ===
-                                                                    "waiting" ||
-                                                                child.status ===
-                                                                    "running",
-                                                        )
-                                                        .map(
-                                                            (child) => child.id,
-                                                        ),
-                                                )
-                                            }
-                                        >
-                                            <Pause size={17} />
-                                        </button>
-                                    )
-                                )}
-                                <button
-                                    className="round-button danger"
-                                    type="button"
-                                    aria-label="取消文件夹传输"
-                                    onClick={() =>
-                                        onCancel(
-                                            group.children
-                                                .filter((child) =>
-                                                    isActiveStatus(child.status),
-                                                )
-                                                .map((child) => child.id),
-                                        )
-                                    }
-                                >
-                                    <X size={18} />
-                                </button>
+                                ) : null}
+                                {!groupActions.isDisabled &&
+                                groupActions.cancelIds.length > 0 ? (
+                                    <button
+                                        className="round-button danger"
+                                        type="button"
+                                        aria-label="取消文件夹传输"
+                                        onClick={() =>
+                                            onCancel(groupActions.cancelIds)
+                                        }
+                                    >
+                                        <X size={18} />
+                                    </button>
+                                ) : !groupActions.isDisabled &&
+                                  groupActions.removeIds.length > 0 ? (
+                                    <button
+                                        className="round-button danger"
+                                        type="button"
+                                        aria-label="移除中断的文件夹任务"
+                                        onClick={() =>
+                                            onRemove(groupActions.removeIds)
+                                        }
+                                    >
+                                        <X size={18} />
+                                    </button>
+                                ) : null}
                             </>
                         )}
                     </div>
@@ -279,11 +333,15 @@ export function TransferGroupItem({
                                     className={
                                         child.status === "failed"
                                             ? "file-error-message"
+                                            : child.status === "interrupted" &&
+                                                child.errorMessage
+                                              ? "file-recovery-message"
                                             : undefined
                                     }
                                     title={child.errorMessage}
                                 >
-                                    {child.status === "failed" &&
+                                    {(child.status === "failed" ||
+                                        child.status === "interrupted") &&
                                     child.errorMessage
                                         ? child.errorMessage
                                         : child.size}
@@ -301,14 +359,21 @@ export function TransferGroupItem({
                             <span
                                 className={`transfer-group-child-status ${child.status}`}
                             >
-                                {statusText[child.status]}
+                                {child.isDiscarding
+                                    ? "移除中"
+                                    : child.isRecovering
+                                      ? "恢复中"
+                                      : child.status === "interrupted" &&
+                                          child.retryable === false
+                                        ? "无法恢复"
+                                        : statusText[child.status]}
                             </span>
                         </div>
                     ))}
                     {group.children.length > visibleChildren.length && (
                         <p className="transfer-group-child-limit">
                             已优先显示前 {visibleChildren.length} 个文件，其余{" "}
-                            {group.children.length - visibleChildren.length} 个仍在后台正常传输
+                            {group.children.length - visibleChildren.length} 个任务未展开显示
                         </p>
                     )}
                 </div>

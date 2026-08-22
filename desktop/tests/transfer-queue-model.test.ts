@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { TransferItemData } from "../src/components/TransferItem";
 import {
     createTransferQueueEntries,
+    getTransferGroupActions,
+    isProcessingTransferStatus,
+    selectFeaturedTransferEntry,
     type TransferFolderEntry,
 } from "../src/transfer-queue-model";
 
@@ -125,6 +128,9 @@ describe("createTransferQueueEntries", () => {
     it.each([
         [["complete", "complete"], "complete"],
         [["failed", "running"], "running"],
+        [["running", "verifying", "interrupted"], "running"],
+        [["paused", "verifying", "interrupted"], "verifying"],
+        [["paused", "waiting", "interrupted"], "interrupted"],
         [["waiting", "paused"], "paused"],
         [["complete", "waiting"], "waiting"],
         [["complete", "failed", "canceled"], "failed"],
@@ -143,22 +149,147 @@ describe("createTransferQueueEntries", () => {
         expect(expectFolder(entry).status).toBe(expectedStatus);
     });
 
-    it("reports completed, failed, and canceled child counts", () => {
+    it("reports terminal, interrupted, and verifying child counts", () => {
         const [entry] = createTransferQueueEntries(
-            (["complete", "failed", "canceled", "waiting"] as const).map(
+            ([
+                "complete",
+                "failed",
+                "canceled",
+                "waiting",
+                "interrupted",
+                "verifying",
+            ] as const).map(
                 (status, index) =>
                     createTransfer({
                         id: `count-${index}`,
                         folderGroupId: "count-group",
                         status,
+                        isRecovering: status === "interrupted",
+                        isDiscarding: status === "canceled",
                     }),
             ),
         );
         const folder = expectFolder(entry);
 
-        expect(folder.fileCount).toBe(4);
+        expect(folder.fileCount).toBe(6);
         expect(folder.completedCount).toBe(1);
         expect(folder.failedCount).toBe(1);
         expect(folder.canceledCount).toBe(1);
+        expect(folder.interruptedCount).toBe(1);
+        expect(folder.verifyingCount).toBe(1);
+        expect(folder.recoveringCount).toBe(1);
+        expect(folder.discardingCount).toBe(1);
+    });
+});
+
+describe("getTransferGroupActions", () => {
+    it("prioritizes active children over paused and interrupted children", () => {
+        const actions = getTransferGroupActions([
+            createTransfer({ id: "waiting", status: "waiting" }),
+            createTransfer({ id: "paused", status: "paused" }),
+            createTransfer({ id: "interrupted", status: "interrupted" }),
+        ]);
+
+        expect(actions.primaryAction).toBe("pause");
+        expect(actions.pauseIds).toEqual(["waiting"]);
+        expect(actions.resumeIds).toEqual([]);
+        expect(actions.cancelIds).toEqual(["waiting", "paused"]);
+        expect(actions.removeIds).toEqual(["interrupted"]);
+    });
+
+    it("does not expose resume while a child is verifying", () => {
+        const actions = getTransferGroupActions([
+            createTransfer({ id: "verifying", status: "verifying" }),
+            createTransfer({ id: "interrupted", status: "interrupted" }),
+        ]);
+
+        expect(actions.primaryAction).toBeNull();
+        expect(actions.resumeIds).toEqual([]);
+        expect(actions.cancelIds).toEqual(["verifying"]);
+    });
+
+    it("resumes paused and interrupted children once no child is active", () => {
+        const actions = getTransferGroupActions([
+            createTransfer({ id: "paused", status: "paused" }),
+            createTransfer({ id: "interrupted", status: "interrupted" }),
+        ]);
+
+        expect(actions.primaryAction).toBe("resume");
+        expect(actions.resumeIds).toEqual(["paused", "interrupted"]);
+    });
+
+    it("disables all group actions while any child is recovering", () => {
+        const actions = getTransferGroupActions([
+            createTransfer({
+                id: "recovering",
+                status: "interrupted",
+                isRecovering: true,
+            }),
+            createTransfer({ id: "paused", status: "paused" }),
+        ]);
+
+        expect(actions.isDisabled).toBe(true);
+        expect(actions.primaryAction).toBeNull();
+        expect(actions.pauseIds).toEqual([]);
+        expect(actions.resumeIds).toEqual([]);
+        expect(actions.cancelIds).toEqual([]);
+        expect(actions.removeIds).toEqual([]);
+    });
+
+    it("disables all group actions while any child is being discarded", () => {
+        const actions = getTransferGroupActions([
+            createTransfer({
+                id: "discarding",
+                status: "interrupted",
+                isDiscarding: true,
+            }),
+            createTransfer({ id: "paused", status: "paused" }),
+        ]);
+
+        expect(actions).toEqual({
+            isDisabled: true,
+            primaryAction: null,
+            pauseIds: [],
+            resumeIds: [],
+            cancelIds: [],
+            removeIds: [],
+        });
+    });
+
+    it("does not resume non-retryable interrupted children but keeps them removable", () => {
+        const actions = getTransferGroupActions([
+            createTransfer({
+                id: "retryable",
+                status: "interrupted",
+                retryable: true,
+            }),
+            createTransfer({
+                id: "not-retryable",
+                status: "interrupted",
+                retryable: false,
+            }),
+        ]);
+
+        expect(actions.primaryAction).toBe("resume");
+        expect(actions.resumeIds).toEqual(["retryable"]);
+        expect(actions.removeIds).toEqual(["retryable", "not-retryable"]);
+    });
+});
+
+describe("queue summary selection", () => {
+    it("counts running and verifying states as processing", () => {
+        expect(isProcessingTransferStatus("running")).toBe(true);
+        expect(isProcessingTransferStatus("verifying")).toBe(true);
+        expect(isProcessingTransferStatus("waiting")).toBe(false);
+        expect(isProcessingTransferStatus("interrupted")).toBe(false);
+    });
+
+    it("features verification before an older interrupted task", () => {
+        const entries = createTransferQueueEntries([
+            createTransfer({ id: "interrupted", status: "interrupted" }),
+            createTransfer({ id: "verifying", status: "verifying" }),
+        ]);
+
+        expect(selectFeaturedTransferEntry(entries)?.id).toBe("verifying");
     });
 });

@@ -1,13 +1,22 @@
-import { ChevronDown, ChevronRight, FileText, Folder } from "lucide-react";
+import {
+    ChevronDown,
+    ChevronRight,
+    FileText,
+    Folder,
+    ShieldCheck,
+} from "lucide-react";
 import { useMemo } from "react";
 import {
     createTransferQueueEntries,
+    isProcessingTransferStatus,
+    selectFeaturedTransferEntry,
     type TransferQueueEntry,
 } from "../transfer-queue-model";
 import { formatSize } from "./FilePicker";
 import { TransferGroupItem } from "./TransferGroupItem";
 import { TransferItem, type TransferItemData } from "./TransferItem";
 import { JustawayAccent } from "./YorozuyaDecor";
+import type { TransferVerification } from "../../electron/ipc";
 
 type TransferQueuePanelProps = {
     transfers: TransferItemData[];
@@ -22,6 +31,8 @@ type TransferQueuePanelProps = {
     onCancel: (target: string | string[]) => void;
     onRemove: (target: string | string[]) => void;
     onOpenLocation: (path: string) => void;
+    verificationMode: TransferVerification;
+    onVerificationModeChange: (mode: TransferVerification) => void;
 };
 
 export function TransferQueuePanel({
@@ -37,6 +48,8 @@ export function TransferQueuePanel({
     onCancel,
     onRemove,
     onOpenLocation,
+    verificationMode,
+    onVerificationModeChange,
 }: TransferQueuePanelProps) {
     const entries = useMemo(
         () => createTransferQueueEntries(transfers),
@@ -48,8 +61,8 @@ export function TransferQueuePanel({
     const completedEntries = entries.filter(
         (entry) => entry.status === "complete",
     );
-    const runningCount = activeEntries.filter(
-        (entry) => entry.status === "running",
+    const processingCount = activeEntries.filter(
+        (entry) => isProcessingTransferStatus(entry.status),
     ).length;
     const totalSpeed = entries.reduce(
         (total, entry) =>
@@ -58,11 +71,7 @@ export function TransferQueuePanel({
                 : total,
         0,
     );
-    const featuredEntry =
-        activeEntries.find((entry) => entry.status === "running") ??
-        activeEntries[0] ??
-        completedEntries[completedEntries.length - 1] ??
-        null;
+    const featuredEntry = selectFeaturedTransferEntry(entries);
 
     const renderEntry = (entry: TransferQueueEntry) =>
         entry.kind === "folder" ? (
@@ -97,8 +106,16 @@ export function TransferQueuePanel({
                   ? `从 ${featuredEntry.targetName} 接收`
                   : `发送到 ${featuredEntry.targetName}`,
               featuredEntry.kind === "folder"
-                  ? `${featuredEntry.completedCount} / ${featuredEntry.fileCount} 个文件`
-                  : featuredEntry.transfer.speed,
+                  ? featuredEntry.discardingCount > 0
+                      ? "移除中"
+                      : featuredEntry.recoveringCount > 0
+                        ? "恢复中"
+                        : `${featuredEntry.completedCount} / ${featuredEntry.fileCount} 个文件`
+                  : featuredEntry.transfer.isDiscarding
+                    ? "移除中"
+                    : featuredEntry.transfer.isRecovering
+                      ? "恢复中"
+                      : featuredEntry.transfer.speed,
           ].join(" · ")
         : "";
 
@@ -119,7 +136,7 @@ export function TransferQueuePanel({
                 <div className="queue-summary">
                     <span>
                         <i className="running-dot" />
-                        {runningCount} 个传输中
+                        {processingCount} 个处理中
                     </span>
                     <span>
                         总速度
@@ -131,6 +148,28 @@ export function TransferQueuePanel({
                             {completedEntries.length} / {entries.length}
                         </strong>
                     </span>
+                    <button
+                        className={`queue-verification-toggle ${
+                            verificationMode === "sha256" ? "is-active" : ""
+                        }`}
+                        type="button"
+                        aria-pressed={verificationMode === "sha256"}
+                        title={
+                            verificationMode === "sha256"
+                                ? "新任务将进行 SHA-256 完整性校验"
+                                : "新任务仅校验文件大小"
+                        }
+                        onClick={() =>
+                            onVerificationModeChange(
+                                verificationMode === "sha256"
+                                    ? "size"
+                                    : "sha256",
+                            )
+                        }
+                    >
+                        <ShieldCheck size={14} />
+                        {verificationMode === "sha256" ? "SHA-256" : "大小校验"}
+                    </button>
                 </div>
                 <button
                     type="button"

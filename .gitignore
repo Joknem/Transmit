@@ -52,6 +52,11 @@ id_ecdsa.*
 *.key
 config.json
 history.json
+transfers.json
+backups/
+recovery/
+*.bak
+*.corrupt-*
 *.part
 
 # OS and editor noise

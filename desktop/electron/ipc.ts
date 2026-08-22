@@ -2,9 +2,37 @@ export type TransferStatus =
     | "waiting"
     | "running"
     | "paused"
+    | "interrupted"
+    | "verifying"
     | "complete"
     | "failed"
     | "canceled";
+export type TransferVerification = "size" | "sha256";
+export type TransferErrorCode =
+    | "AUTHENTICATION_FAILED"
+    | "HOST_KEY_MISMATCH"
+    | "DNS_LOOKUP_FAILED"
+    | "CONNECTION_REFUSED"
+    | "CONNECTION_TIMEOUT"
+    | "CONNECTION_LOST"
+    | "PRIVATE_KEY_UNREADABLE"
+    | "DESTINATION_NOT_FOUND"
+    | "LOCAL_PERMISSION_DENIED"
+    | "REMOTE_PERMISSION_DENIED"
+    | "LOCAL_DISK_FULL"
+    | "REMOTE_DISK_FULL"
+    | "LOCAL_IO_ERROR"
+    | "REMOTE_IO_ERROR"
+    | "REMOTE_OPERATION_UNSUPPORTED"
+    | "SOURCE_NOT_FOUND"
+    | "SOURCE_CHANGED"
+    | "INVALID_PATH"
+    | "DESTINATION_CONFLICT"
+    | "SIZE_MISMATCH"
+    | "CHECKSUM_MISMATCH"
+    | "TASK_CONFLICT"
+    | "RESUME_STATE_INVALID"
+    | "UNKNOWN";
 export type TargetType = "pc" | "nas" | "smartphone";
 export type TargetSource = "manual" | "ssh-import";
 
@@ -17,6 +45,7 @@ export type PickedFilePayload = {
     relativePath?: string;
     folderGroupId?: string;
     folderName?: string;
+    modifiedAt?: string;
 };
 
 export type InspectDroppedPathsRequest = {
@@ -52,6 +81,7 @@ export type SendFilesRequest = {
     identityFile?: string;
     hostKeyFingerprint?: string;
     dest?: string;
+    verification?: TransferVerification;
     files: TransferFilePayload[];
 };
 
@@ -68,6 +98,8 @@ export type TransferProgressEvent = {
     speedBytesPerSecond: number;
     status: TransferStatus;
     errorMessage?: string;
+    errorCode?: TransferErrorCode;
+    retryable?: boolean;
 };
 
 export type RemoteDirectoryEntry = {
@@ -145,6 +177,7 @@ export type DownloadFilesRequest = {
     identityFile?: string;
     hostKeyFingerprint?: string;
     localDirectory: string;
+    verification?: TransferVerification;
     files: TransferFilePayload[];
     directories?: DownloadDirectoryPayload[];
 };
@@ -159,6 +192,39 @@ export type TransferControlResponse = {
     ok: boolean;
     message?: string;
 };
+
+export type RecoverableTransferItem = {
+    id: string;
+    batchId: string;
+    status: Exclude<
+        TransferStatus,
+        "complete" | "failed" | "canceled"
+    >;
+    direction: "send" | "receive";
+    fileName: string;
+    totalBytes: number;
+    transferredBytes: number;
+    targetId: string;
+    targetName: string;
+    targetHost: string;
+    destination?: string;
+    folderGroupId?: string;
+    folderName?: string;
+    interruptedAt: string;
+    retryable?: boolean;
+    errorMessage?: string;
+    errorCode?: TransferErrorCode;
+};
+
+export type ListRecoverableTransfersResponse = {
+    items: RecoverableTransferItem[];
+};
+
+export type RecoverTransfersRequest = {
+    ids: string[];
+};
+
+export type DiscardRecoverableTransfersRequest = RecoverTransfersRequest;
 
 export type TransferHistoryStatus = "complete" | "failed" | "canceled";
 

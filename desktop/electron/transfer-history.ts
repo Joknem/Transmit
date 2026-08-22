@@ -1,121 +1,241 @@
 import { app } from "electron";
-import crypto from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
+import {
+    getDurableJsonPaths,
+    readDurableJson,
+    writeDurableJson,
+    type DurableJsonOptions,
+} from "./durable-json.js";
 import type { TransferHistoryItem } from "./ipc.js";
 
-const TRANSFER_HISTORY_VERSION = 1;
-const MAX_HISTORY_ITEMS = 500;
+export const TRANSFER_HISTORY_VERSION = 1;
+export const MAX_HISTORY_ITEMS = 500;
 
 type TransferHistoryFile = {
     version: typeof TRANSFER_HISTORY_VERSION;
     entries: TransferHistoryItem[];
 };
 
-let mutationQueue: Promise<void> = Promise.resolve();
+const HISTORY_KEYS = new Set(["version", "entries"]);
+const HISTORY_ITEM_KEYS = new Set([
+    "id",
+    "taskId",
+    "direction",
+    "fileName",
+    "totalBytes",
+    "transferredBytes",
+    "targetId",
+    "targetName",
+    "targetHost",
+    "destination",
+    "status",
+    "errorMessage",
+    "startedAt",
+    "finishedAt",
+]);
 
-function getTransferHistoryPath() {
+let mutationQueue: Promise<unknown> = Promise.resolve();
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowedKeys: Set<string>) {
+    return Object.keys(value).every((key) => allowedKeys.has(key));
+}
+
+function strictString(value: unknown) {
+    return typeof value === "string" && value.length > 0 && value === value.trim()
+        ? value
+        : null;
+}
+
+function nonEmptyString(value: unknown) {
+    return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function optionalNonEmptyString(
+    value: Record<string, unknown>,
+    key: string,
+): string | null | undefined {
+    return key in value ? nonEmptyString(value[key]) : undefined;
+}
+
+function isByteCount(value: unknown) {
+    return Number.isSafeInteger(value) && Number(value) >= 0;
+}
+
+function isIsoDate(value: string) {
+    return !Number.isNaN(Date.parse(value));
+}
+
+function decodeHistoryItem(value: unknown): TransferHistoryItem | null {
+    if (!isPlainRecord(value) || !hasOnlyKeys(value, HISTORY_ITEM_KEYS)) {
+        return null;
+    }
+
+    const id = strictString(value.id);
+    const taskId = strictString(value.taskId);
+    const fileName = nonEmptyString(value.fileName);
+    const targetId = strictString(value.targetId);
+    const targetName = strictString(value.targetName);
+    const targetHost = strictString(value.targetHost);
+    const startedAt = strictString(value.startedAt);
+    const finishedAt = strictString(value.finishedAt);
+    const destination = optionalNonEmptyString(value, "destination");
+    const errorMessage = optionalNonEmptyString(value, "errorMessage");
+    if (
+        !id ||
+        !taskId ||
+        !fileName ||
+        !targetId ||
+        !targetName ||
+        !targetHost ||
+        !startedAt ||
+        !finishedAt ||
+        destination === null ||
+        errorMessage === null
+    ) {
+        return null;
+    }
+    if (!isIsoDate(startedAt) || !isIsoDate(finishedAt)) {
+        return null;
+    }
+    if (
+        !isByteCount(value.totalBytes) ||
+        !isByteCount(value.transferredBytes) ||
+        Number(value.transferredBytes) > Number(value.totalBytes)
+    ) {
+        return null;
+    }
+    if (value.direction !== "send" && value.direction !== "receive") {
+        return null;
+    }
+    if (
+        value.status !== "complete" &&
+        value.status !== "failed" &&
+        value.status !== "canceled"
+    ) {
+        return null;
+    }
+
+    return {
+        id,
+        taskId,
+        direction: value.direction,
+        fileName,
+        totalBytes: Number(value.totalBytes),
+        transferredBytes: Number(value.transferredBytes),
+        targetId,
+        targetName,
+        targetHost,
+        ...(destination ? { destination } : {}),
+        status: value.status,
+        ...(errorMessage ? { errorMessage } : {}),
+        startedAt,
+        finishedAt,
+    };
+}
+
+function decodeHistoryFile(value: unknown) {
+    if (!isPlainRecord(value) || !hasOnlyKeys(value, HISTORY_KEYS)) {
+        return null;
+    }
+    if (
+        value.version !== TRANSFER_HISTORY_VERSION ||
+        !Array.isArray(value.entries) ||
+        value.entries.length > MAX_HISTORY_ITEMS
+    ) {
+        return null;
+    }
+
+    const entries: TransferHistoryItem[] = [];
+    const historyIds = new Set<string>();
+    const taskIds = new Set<string>();
+    for (const rawEntry of value.entries) {
+        const entry = decodeHistoryItem(rawEntry);
+        if (
+            !entry ||
+            historyIds.has(entry.id) ||
+            taskIds.has(entry.taskId)
+        ) {
+            return null;
+        }
+        historyIds.add(entry.id);
+        taskIds.add(entry.taskId);
+        entries.push(entry);
+    }
+
+    return {
+        value: {
+            version: TRANSFER_HISTORY_VERSION,
+            entries,
+        } satisfies TransferHistoryFile,
+    };
+}
+
+export function getTransferHistoryPath() {
     return path.join(app.getPath("userData"), "history.json");
 }
 
-function isHistoryItem(value: unknown): value is TransferHistoryItem {
-    if (!value || typeof value !== "object") {
-        return false;
-    }
-
-    const item = value as Record<string, unknown>;
-    return (
-        typeof item.id === "string" &&
-        typeof item.taskId === "string" &&
-        (item.direction === "send" || item.direction === "receive") &&
-        typeof item.fileName === "string" &&
-        typeof item.totalBytes === "number" &&
-        typeof item.transferredBytes === "number" &&
-        typeof item.targetId === "string" &&
-        typeof item.targetName === "string" &&
-        typeof item.targetHost === "string" &&
-        (item.status === "complete" ||
-            item.status === "failed" ||
-            item.status === "canceled") &&
-        typeof item.startedAt === "string" &&
-        typeof item.finishedAt === "string"
-    );
+export function getTransferHistoryBackupPath() {
+    return getDurableJsonPaths(getTransferHistoryPath()).backupPath;
 }
 
-async function readHistoryFile(): Promise<TransferHistoryFile> {
-    try {
-        const value = JSON.parse(
-            await fs.readFile(getTransferHistoryPath(), "utf-8"),
-        ) as Record<string, unknown>;
-        if (
-            value.version !== TRANSFER_HISTORY_VERSION ||
-            !Array.isArray(value.entries)
-        ) {
-            throw new Error("传输历史格式无效");
-        }
+export function getTransferHistoryRecoveryDirectory() {
+    return getDurableJsonPaths(getTransferHistoryPath()).recoveryDirectory;
+}
 
-        return {
+function getTransferHistoryOptions(): DurableJsonOptions<TransferHistoryFile> {
+    return {
+        primaryPath: getTransferHistoryPath(),
+        label: "传输历史",
+        decode: decodeHistoryFile,
+        createDefault: () => ({
             version: TRANSFER_HISTORY_VERSION,
-            entries: value.entries.filter(isHistoryItem),
-        };
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            return { version: TRANSFER_HISTORY_VERSION, entries: [] };
-        }
-        throw error;
-    }
+            entries: [],
+        }),
+    };
 }
 
-async function writeHistoryFile(history: TransferHistoryFile) {
-    const historyPath = getTransferHistoryPath();
-    const directoryPath = path.dirname(historyPath);
-    const temporaryPath = path.join(
-        directoryPath,
-        `.${path.basename(historyPath)}.${process.pid}-${crypto.randomUUID()}.tmp`,
-    );
-    let committed = false;
-
-    await fs.mkdir(directoryPath, { recursive: true });
-    try {
-        await fs.writeFile(
-            temporaryPath,
-            `${JSON.stringify(history, null, 4)}\n`,
-            { encoding: "utf-8", flag: "wx" },
-        );
-        await fs.rename(temporaryPath, historyPath);
-        committed = true;
-    } finally {
-        if (!committed) {
-            await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-        }
-    }
+async function readHistoryFileNow() {
+    return readDurableJson(getTransferHistoryOptions());
 }
 
-function enqueueMutation(mutation: () => Promise<void>) {
-    const nextMutation = mutationQueue.then(mutation, mutation);
-    mutationQueue = nextMutation.catch(() => undefined);
-    return nextMutation;
+async function writeHistoryFileNow(history: TransferHistoryFile) {
+    await writeDurableJson(getTransferHistoryOptions(), history);
 }
 
-export async function listTransferHistory() {
-    await mutationQueue;
-    const history = await readHistoryFile();
-    return [...history.entries].sort(
+function enqueueHistoryOperation<T>(operation: () => Promise<T>) {
+    const nextOperation = mutationQueue.then(operation, operation);
+    mutationQueue = nextOperation.catch(() => undefined);
+    return nextOperation;
+}
+
+function sortHistoryEntries(entries: TransferHistoryItem[]) {
+    return [...entries].sort(
         (left, right) =>
             Date.parse(right.finishedAt) - Date.parse(left.finishedAt),
     );
 }
 
+export function listTransferHistory() {
+    return enqueueHistoryOperation(async () => {
+        const history = await readHistoryFileNow();
+        return sortHistoryEntries(history.entries);
+    });
+}
+
 export function recordTransferHistory(item: TransferHistoryItem) {
-    return enqueueMutation(async () => {
-        const history = await readHistoryFile();
-        const entries = [
+    return enqueueHistoryOperation(async () => {
+        const history = await readHistoryFileNow();
+        const entries = sortHistoryEntries([
             item,
             ...history.entries.filter(
                 (historyItem) => historyItem.taskId !== item.taskId,
             ),
-        ].slice(0, MAX_HISTORY_ITEMS);
-        await writeHistoryFile({
+        ]).slice(0, MAX_HISTORY_ITEMS);
+        await writeHistoryFileNow({
             version: TRANSFER_HISTORY_VERSION,
             entries,
         });
@@ -123,10 +243,14 @@ export function recordTransferHistory(item: TransferHistoryItem) {
 }
 
 export function clearTransferHistory() {
-    return enqueueMutation(() =>
-        writeHistoryFile({
+    return enqueueHistoryOperation(() =>
+        writeHistoryFileNow({
             version: TRANSFER_HISTORY_VERSION,
             entries: [],
         }),
     );
+}
+
+export async function flushTransferHistory() {
+    await mutationQueue;
 }

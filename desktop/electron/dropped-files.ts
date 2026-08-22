@@ -114,6 +114,7 @@ export async function inspectDroppedPaths(
                     name: path.basename(absolutePath),
                     size: rootStat.size,
                     path: absolutePath,
+                    modifiedAt: rootStat.mtime.toISOString(),
                 });
                 continue;
             }
@@ -214,6 +215,7 @@ export async function inspectDroppedPaths(
                             name: entry.name,
                             size: stat.size,
                             path: entryPath,
+                            modifiedAt: stat.mtime.toISOString(),
                             relativePath: toRemoteRelativePath(
                                 remoteFolderName,
                                 relativePath,
