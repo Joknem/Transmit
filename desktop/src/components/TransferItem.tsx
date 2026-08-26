@@ -28,6 +28,7 @@ export type TransferItemData = {
     targetName: string;
     targetHost: string;
     targetDest?: string;
+    identityFile?: string;
     errorMessage?: string;
     retryable?: boolean;
     direction: "send" | "receive";

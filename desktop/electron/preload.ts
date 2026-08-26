@@ -8,6 +8,7 @@ import type {
     AuthorizeSshKeyRequest,
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
+    CaptureClipboardImageResponse,
     ClearTransferHistoryResponse,
     CreateTargetRequest,
     CreateTargetResponse,
@@ -16,14 +17,18 @@ import type {
     DiscardRecoverableTransfersRequest,
     DownloadFilesRequest,
     DownloadFilesResponse,
+    GetSshIdentityStatusRequest,
     InspectDroppedPathsRequest,
     InspectDroppedPathsResponse,
     ListRecoverableTransfersResponse,
     OpenLocalPathRequest,
     OpenLocalPathResponse,
+    PickFilesRequest,
     PickedFilePayload,
     PickDownloadDirectoryResponse,
     PickSshIdentityResponse,
+    PrepareRemoteDestinationRequest,
+    PrepareRemoteDestinationResponse,
     PrepareRemoteDownloadRequest,
     PrepareRemoteDownloadResponse,
     RecoverTransfersRequest,
@@ -31,22 +36,27 @@ import type {
     SendFilesResponse,
     SshAuthenticationRequest,
     SshAuthenticationResponse,
+    SshIdentityAccessResponse,
     TransferControlRequest,
     TransferControlResponse,
     TransferHistoryItem,
     TransferProgressEvent,
+    UnlockSshIdentityRequest,
+    UnlockSshIdentityResponse,
     UpdateTargetRequest,
     UpdateTargetResponse,
 } from "./ipc.js";
 
 contextBridge.exposeInMainWorld("transmit", {
-    version: "0.2.0",
+    version: "0.3.5",
     platform: process.platform,
     listTargets: () => ipcRenderer.invoke("targets:list"),
     checkTargets: () => ipcRenderer.invoke("targets:check"),
     listSshCandidates: () => ipcRenderer.invoke("targets:ssh-candidates"),
-    pickFiles: (): Promise<PickedFilePayload[]> =>
-        ipcRenderer.invoke("files:pick"),
+    pickFiles: (request?: PickFilesRequest): Promise<PickedFilePayload[]> =>
+        ipcRenderer.invoke("files:pick", request),
+    captureClipboardImage: (): Promise<CaptureClipboardImageResponse> =>
+        ipcRenderer.invoke("clipboard:capture-image"),
     getPathForFile: (file: File) => webUtils.getPathForFile(file),
     inspectDroppedPaths: (
         request: InspectDroppedPathsRequest,
@@ -66,6 +76,14 @@ contextBridge.exposeInMainWorld("transmit", {
         ipcRenderer.invoke("targets:delete", request),
     pickSshIdentity: (): Promise<PickSshIdentityResponse> =>
         ipcRenderer.invoke("ssh-auth:pick-identity"),
+    getSshIdentityStatus: (
+        request: GetSshIdentityStatusRequest,
+    ): Promise<SshIdentityAccessResponse> =>
+        ipcRenderer.invoke("ssh-auth:identity-status", request),
+    unlockSshIdentity: (
+        request: UnlockSshIdentityRequest,
+    ): Promise<UnlockSshIdentityResponse> =>
+        ipcRenderer.invoke("ssh-auth:unlock-identity", request),
     testSshAuthentication: (
         request: SshAuthenticationRequest,
     ): Promise<SshAuthenticationResponse> =>
@@ -74,6 +92,10 @@ contextBridge.exposeInMainWorld("transmit", {
         request: AuthorizeSshKeyRequest,
     ): Promise<SshAuthenticationResponse> =>
         ipcRenderer.invoke("ssh-auth:authorize", request),
+    prepareRemoteDestination: (
+        request: PrepareRemoteDestinationRequest,
+    ): Promise<PrepareRemoteDestinationResponse> =>
+        ipcRenderer.invoke("remote:prepare-upload-destination", request),
     sendFiles: (request: SendFilesRequest): Promise<SendFilesResponse> =>
         ipcRenderer.invoke("transfer:send", request),
     browseRemoteDirectory: (

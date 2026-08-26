@@ -80,6 +80,11 @@ export type TransferTaskCheckpointPatch = Partial<
     >
 >;
 
+export type TransferTaskCheckpointUpdate = {
+    taskId: string;
+    patch: TransferTaskCheckpointPatch;
+};
+
 const terminalStatuses = new Set<TransferStatus>([
     "complete",
     "failed",
@@ -103,6 +108,7 @@ const validErrorCodes = new Set<TransferErrorCode>([
     "CONNECTION_TIMEOUT",
     "CONNECTION_LOST",
     "PRIVATE_KEY_UNREADABLE",
+    "PRIVATE_KEY_PASSPHRASE_REQUIRED",
     "DESTINATION_NOT_FOUND",
     "LOCAL_PERMISSION_DENIED",
     "REMOTE_PERMISSION_DENIED",
@@ -582,6 +588,14 @@ export function createTransferJournalBatch(
                 code: "TASK_CONFLICT",
             });
         }
+        if (
+            !isPlainRecord(request) ||
+            !isConnectionRequest(request, direction)
+        ) {
+            throw Object.assign(new Error("传输请求包含无效字段或路径"), {
+                code: "INVALID_PATH",
+            });
+        }
 
         const journal = await readJournalNow();
         const existingTaskIds = new Set(
@@ -657,6 +671,39 @@ function assertValidCheckpointPatch(patch: TransferTaskCheckpointPatch) {
     }
 }
 
+function applyTransferTaskPatch(
+    task: PersistedTransferTask,
+    patch: TransferTaskCheckpointPatch,
+    now: string,
+    allowTransferredBytesDecrease: boolean,
+) {
+    const requestedTransferredBytes =
+        patch.transferredBytes === undefined
+            ? task.transferredBytes
+            : Math.min(task.totalBytes, patch.transferredBytes);
+    Object.assign(task, patch, {
+        transferredBytes: allowTransferredBytesDecrease
+            ? requestedTransferredBytes
+            : Math.max(task.transferredBytes, requestedTransferredBytes),
+        updatedAt: now,
+    });
+    if (
+        patch.status &&
+        patch.status !== "failed" &&
+        patch.status !== "interrupted"
+    ) {
+        if (patch.errorMessage === undefined) {
+            delete task.errorMessage;
+        }
+        if (patch.errorCode === undefined) {
+            delete task.errorCode;
+        }
+        if (patch.retryable === undefined) {
+            delete task.retryable;
+        }
+    }
+}
+
 function updateTransferJournalTaskInternal(
     batchId: string,
     taskId: string,
@@ -672,31 +719,12 @@ function updateTransferJournalTaskInternal(
             return false;
         }
         const now = new Date().toISOString();
-        const requestedTransferredBytes =
-            patch.transferredBytes === undefined
-                ? task.transferredBytes
-                : Math.min(task.totalBytes, patch.transferredBytes);
-        Object.assign(task, patch, {
-            transferredBytes: allowTransferredBytesDecrease
-                ? requestedTransferredBytes
-                : Math.max(task.transferredBytes, requestedTransferredBytes),
-            updatedAt: now,
-        });
-        if (
-            patch.status &&
-            patch.status !== "failed" &&
-            patch.status !== "interrupted"
-        ) {
-            if (patch.errorMessage === undefined) {
-                delete task.errorMessage;
-            }
-            if (patch.errorCode === undefined) {
-                delete task.errorCode;
-            }
-            if (patch.retryable === undefined) {
-                delete task.retryable;
-            }
-        }
+        applyTransferTaskPatch(
+            task,
+            patch,
+            now,
+            allowTransferredBytesDecrease,
+        );
         batch.updatedAt = now;
         await writeDurableJson(getOptions(), journal);
         return true;
@@ -709,6 +737,50 @@ export function updateTransferJournalTask(
     patch: TransferTaskCheckpointPatch,
 ) {
     return updateTransferJournalTaskInternal(batchId, taskId, patch, false);
+}
+
+export function updateTransferJournalTasks(
+    batchId: string,
+    updates: TransferTaskCheckpointUpdate[],
+) {
+    return enqueueMutation(async () => {
+        if (updates.length === 0) {
+            return true;
+        }
+        const requestedIds = new Set<string>();
+        updates.forEach(({ taskId, patch }) => {
+            if (!taskId || requestedIds.has(taskId)) {
+                throw new TypeError("批量传输检查点包含重复或空任务 ID");
+            }
+            requestedIds.add(taskId);
+            assertValidCheckpointPatch(patch);
+        });
+
+        const journal = await readJournalNow();
+        const batch = journal.batches.find((item) => item.id === batchId);
+        if (!batch) {
+            return false;
+        }
+        const tasksById = new Map(
+            batch.tasks.map((task) => [task.id, task] as const),
+        );
+        if (updates.some(({ taskId }) => !tasksById.has(taskId))) {
+            return false;
+        }
+
+        const now = new Date().toISOString();
+        updates.forEach(({ taskId, patch }) => {
+            applyTransferTaskPatch(
+                tasksById.get(taskId)!,
+                patch,
+                now,
+                false,
+            );
+        });
+        batch.updatedAt = now;
+        await writeDurableJson(getOptions(), journal);
+        return true;
+    });
 }
 
 export function reconcileTransferJournalTask(
@@ -825,6 +897,9 @@ export async function listRecoverableTransfers(): Promise<
                     targetId: batch.request.targetId,
                     targetName: batch.request.targetName,
                     targetHost: batch.request.host,
+                    ...(batch.request.identityFile
+                        ? { identityFile: batch.request.identityFile }
+                        : {}),
                     ...(destination ? { destination } : {}),
                     ...(file.folderGroupId
                         ? { folderGroupId: file.folderGroupId }

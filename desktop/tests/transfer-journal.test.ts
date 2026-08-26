@@ -26,6 +26,7 @@ import {
     removeSettledTransferJournalBatches,
     removeTransferJournalBatchIfFinalized,
     updateTransferJournalTask,
+    updateTransferJournalTasks,
 } from "../electron/transfer-journal";
 
 let temporaryDirectory = "";
@@ -135,6 +136,49 @@ describe("transfer recovery journal", () => {
             (await getTransferJournalBatch(batch.id))?.tasks[0]
                 .transferredBytes,
         ).toBe(200);
+    });
+
+    it("updates multiple task checkpoints atomically in one journal mutation", async () => {
+        const batch = await createTransferJournalBatch(
+            "send",
+            createSendRequest(["task-1", "task-2"]),
+        );
+
+        await expect(
+            updateTransferJournalTasks(batch.id, [
+                {
+                    taskId: "task-1",
+                    patch: { status: "running", transferredBytes: 512 },
+                },
+                {
+                    taskId: "task-2",
+                    patch: { status: "paused", transferredBytes: 256 },
+                },
+            ]),
+        ).resolves.toBe(true);
+        expect((await getTransferJournalBatch(batch.id))?.tasks).toEqual([
+            expect.objectContaining({
+                id: "task-1",
+                status: "running",
+                transferredBytes: 512,
+            }),
+            expect.objectContaining({
+                id: "task-2",
+                status: "paused",
+                transferredBytes: 256,
+            }),
+        ]);
+
+        await expect(
+            updateTransferJournalTasks(batch.id, [
+                { taskId: "task-1", patch: { transferredBytes: 900 } },
+                { taskId: "missing", patch: { transferredBytes: 900 } },
+            ]),
+        ).resolves.toBe(false);
+        expect(
+            (await getTransferJournalBatch(batch.id))?.tasks[0]
+                .transferredBytes,
+        ).toBe(512);
     });
 
     it("preserves an existing interrupted error and updates only changed batches", async () => {
@@ -344,6 +388,21 @@ describe("transfer recovery journal", () => {
                 createSendRequest(["duplicate", "duplicate"]),
             ),
         ).rejects.toMatchObject({ code: "TASK_CONFLICT" });
+        expect(await listTransferJournalBatches()).toEqual([]);
+    });
+
+    it("rejects secret fields before they can reach the durable journal", async () => {
+        const request = {
+            ...createSendRequest(),
+            passphrase: "must-never-be-persisted",
+        };
+
+        await expect(
+            createTransferJournalBatch(
+                "send",
+                request as SendFilesRequest,
+            ),
+        ).rejects.toMatchObject({ code: "INVALID_PATH" });
         expect(await listTransferJournalBatches()).toEqual([]);
     });
 

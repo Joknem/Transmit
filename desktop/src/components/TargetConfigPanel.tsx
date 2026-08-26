@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
     Check,
     ChevronDown,
     Fingerprint,
+    FolderCheck,
+    FolderPlus,
     KeyRound,
     LoaderCircle,
     Save,
@@ -14,6 +16,7 @@ import type {
     CreateTargetRequest,
     SshAuthenticationRequest,
     SshAuthenticationResponse,
+    SshIdentityAccessResponse,
     SshIdentitySummary,
     TargetType,
 } from "../../electron/ipc";
@@ -48,10 +51,26 @@ type AuthViewStatus =
     | "checking"
     | "untrusted"
     | "authentication-failed"
+    | "passphrase-required"
     | "authorizing"
     | "connected"
     | "host-mismatch"
     | "error";
+
+type DestinationCheckState =
+    | "idle"
+    | "checking"
+    | "exists"
+    | "missing"
+    | "creating"
+    | "created"
+    | "not-directory"
+    | "error";
+
+type PendingIdentityAction =
+    | { kind: "selection" }
+    | { kind: "test"; trustedFingerprint?: string }
+    | { kind: "destination"; createIfMissing: boolean };
 
 const targetTypeOptions: Array<{ value: TargetType; label: string }> = [
     { value: "pc", label: "电脑" },
@@ -105,12 +124,27 @@ export function TargetConfigPanel({
     const [observedFingerprint, setObservedFingerprint] = useState<string>();
     const [identity, setIdentity] = useState<SshIdentitySummary>();
     const [password, setPassword] = useState("");
+    const [pendingIdentityAction, setPendingIdentityAction] =
+        useState<PendingIdentityAction>();
+    const [identityPassphrase, setIdentityPassphrase] = useState("");
+    const [identityUnlockError, setIdentityUnlockError] = useState<string>();
+    const [isUnlockingIdentity, setIsUnlockingIdentity] = useState(false);
+    const [destinationState, setDestinationState] =
+        useState<DestinationCheckState>("idle");
+    const [destinationMessage, setDestinationMessage] = useState<string>();
+    const authAttemptRef = useRef(0);
+    const destinationAttemptRef = useRef(0);
     const [showAuthDetails, setShowAuthDetails] = useState(
         () => mode !== "edit" || !device?.hostKeyFingerprint,
     );
 
     const isAuthBusy =
-        authStatus === "checking" || authStatus === "authorizing";
+        authStatus === "checking" ||
+        authStatus === "authorizing" ||
+        isUnlockingIdentity;
+    const isDestinationBusy =
+        destinationState === "checking" || destinationState === "creating";
+    const isOperationBusy = isSaving || isAuthBusy || isDestinationBusy;
 
     useEffect(() => {
         const nextForm = getFormFromDevice(device);
@@ -125,10 +159,19 @@ export function TargetConfigPanel({
         setObservedFingerprint(undefined);
         setIdentity(undefined);
         setPassword("");
+        setPendingIdentityAction(undefined);
+        setIdentityPassphrase("");
+        setIdentityUnlockError(undefined);
+        setIsUnlockingIdentity(false);
+        setDestinationState("idle");
+        setDestinationMessage(undefined);
+        authAttemptRef.current += 1;
+        destinationAttemptRef.current += 1;
         setShowAuthDetails(mode !== "edit" || !device?.hostKeyFingerprint);
     }, [device, mode]);
 
     function resetAuthentication(hostChanged = false) {
+        authAttemptRef.current += 1;
         setAuthStatus(
             !hostChanged && form.hostKeyFingerprint ? "trusted" : "idle",
         );
@@ -139,6 +182,15 @@ export function TargetConfigPanel({
         );
         setObservedFingerprint(undefined);
         setPassword("");
+        setPendingIdentityAction(undefined);
+        setIdentityPassphrase("");
+        setIdentityUnlockError(undefined);
+    }
+
+    function resetDestinationCheck() {
+        destinationAttemptRef.current += 1;
+        setDestinationState("idle");
+        setDestinationMessage(undefined);
     }
 
     function updateForm<K extends keyof TargetConfigForm>(
@@ -154,6 +206,16 @@ export function TargetConfigPanel({
         if (hostChanged || key === "username") {
             resetAuthentication(hostChanged);
             setShowAuthDetails(true);
+        }
+        if (
+            key === "host" ||
+            key === "port" ||
+            key === "username" ||
+            key === "identityFile" ||
+            key === "hostKeyFingerprint" ||
+            key === "dest"
+        ) {
+            resetDestinationCheck();
         }
         setLocalError(null);
     }
@@ -183,16 +245,107 @@ export function TargetConfigPanel({
         };
     }
 
+    function applyIdentityAccessResponse(
+        response: SshIdentityAccessResponse,
+    ) {
+        const identityFile =
+            response.identity?.identityFile ?? response.identityFile;
+        if (response.identity) {
+            setIdentity(response.identity);
+        }
+        if (identityFile) {
+            setForm((currentForm) => ({
+                ...currentForm,
+                identityFile,
+            }));
+            resetDestinationCheck();
+        }
+    }
+
+    function requestIdentityPassphrase(
+        identityFile: string,
+        action: PendingIdentityAction,
+        message = "私钥已加密，请先输入口令",
+    ) {
+        setForm((currentForm) => ({
+            ...currentForm,
+            identityFile,
+        }));
+        setIdentity(undefined);
+        setPendingIdentityAction(action);
+        setIdentityPassphrase("");
+        setIdentityUnlockError(undefined);
+        setAuthStatus("passphrase-required");
+        setAuthMessage(message);
+        setShowAuthDetails(true);
+        resetDestinationCheck();
+    }
+
+    async function ensureIdentityForAction(action: PendingIdentityAction) {
+        const identityFile = form.identityFile.trim();
+        const authGeneration = authAttemptRef.current;
+
+        try {
+            const response = await window.transmit?.getSshIdentityStatus(
+                identityFile ? { identityFile } : {},
+            );
+            if (!response) {
+                throw new Error("私钥状态服务不可用");
+            }
+            if (authAttemptRef.current !== authGeneration) {
+                return false;
+            }
+            if (response.ok && response.status === "ready") {
+                applyIdentityAccessResponse(response);
+                return true;
+            }
+            if (response.status === "passphrase-required") {
+                const unlockIdentityFile =
+                    response.identityFile ?? identityFile;
+                if (!unlockIdentityFile) {
+                    setAuthStatus("error");
+                    setAuthMessage("无法确定需要解锁的 SSH 私钥");
+                    setShowAuthDetails(true);
+                    return false;
+                }
+                requestIdentityPassphrase(
+                    unlockIdentityFile,
+                    action,
+                    response.message,
+                );
+                return false;
+            }
+            setAuthStatus("error");
+            setAuthMessage(response.message ?? "无法读取 SSH 私钥");
+            setShowAuthDetails(true);
+            return false;
+        } catch (error) {
+            if (authAttemptRef.current !== authGeneration) {
+                return false;
+            }
+            console.log("检查 SSH 私钥失败", error);
+            setAuthStatus("error");
+            setAuthMessage("无法检查 SSH 私钥");
+            setShowAuthDetails(true);
+            return false;
+        }
+    }
+
     function applyAuthenticationResponse(response: SshAuthenticationResponse) {
         if (response.hostKeyFingerprint) {
             setObservedFingerprint(response.hostKeyFingerprint);
         }
+        const responseIdentityFile =
+            response.identity?.identityFile ?? response.identityFile;
         if (response.identity) {
             setIdentity(response.identity);
+        }
+        if (responseIdentityFile) {
             setForm((currentForm) => ({
                 ...currentForm,
-                identityFile: response.identity?.identityFile ?? "",
+                identityFile: responseIdentityFile,
             }));
+            resetDestinationCheck();
         }
         setAuthMessage(response.message ?? "SSH 鉴权失败");
         setAuthStatus(
@@ -211,27 +364,41 @@ export function TargetConfigPanel({
                     response.hostKeyFingerprint ??
                     currentForm.hostKeyFingerprint,
             }));
+            resetDestinationCheck();
         }
     }
 
     async function handlePickIdentity() {
-        if (isAuthBusy || isSaving) {
+        if (isOperationBusy) {
             return;
         }
+        setPendingIdentityAction(undefined);
+        setIdentityPassphrase("");
+        setIdentityUnlockError(undefined);
         try {
             const response = await window.transmit?.pickSshIdentity();
-            if (!response?.ok) {
+            if (!response) {
+                throw new Error("选择 SSH 密钥服务不可用");
+            }
+            if (
+                response.status === "passphrase-required" &&
+                response.identityFile
+            ) {
+                requestIdentityPassphrase(
+                    response.identityFile,
+                    { kind: "selection" },
+                    response.message,
+                );
+                return;
+            }
+            if (!response.ok || response.status !== "ready") {
                 if (response?.message) {
                     setAuthStatus("error");
                     setAuthMessage(response.message);
                 }
                 return;
             }
-            setIdentity(response.identity);
-            setForm((currentForm) => ({
-                ...currentForm,
-                identityFile: response.identity?.identityFile ?? "",
-            }));
+            applyIdentityAccessResponse(response);
             setAuthStatus(form.hostKeyFingerprint ? "trusted" : "idle");
             setAuthMessage("密钥已选择，点击测试连接完成验证");
             setPassword("");
@@ -242,7 +409,7 @@ export function TargetConfigPanel({
         }
     }
 
-    async function handleTestAuthentication(
+    async function runAuthenticationTest(
         trustedFingerprint = form.hostKeyFingerprint,
     ) {
         const request = getAuthenticationRequest(trustedFingerprint);
@@ -250,6 +417,8 @@ export function TargetConfigPanel({
             return;
         }
 
+        const attempt = authAttemptRef.current + 1;
+        authAttemptRef.current = attempt;
         setAuthStatus("checking");
         setAuthMessage("正在建立安全连接…");
         setLocalError(null);
@@ -260,12 +429,210 @@ export function TargetConfigPanel({
             if (!response) {
                 throw new Error("鉴权服务不可用");
             }
+            if (authAttemptRef.current !== attempt) {
+                return;
+            }
+            if (response.status === "passphrase-required") {
+                const identityFile =
+                    response.identityFile ??
+                    response.identity?.identityFile ??
+                    form.identityFile.trim();
+                if (identityFile) {
+                    requestIdentityPassphrase(identityFile, {
+                        kind: "test",
+                        trustedFingerprint,
+                    });
+                    return;
+                }
+            }
             applyAuthenticationResponse(response);
         } catch (error) {
+            if (authAttemptRef.current !== attempt) {
+                return;
+            }
             console.log("测试 SSH 鉴权失败", error);
             setAuthStatus("error");
             setAuthMessage("无法完成 SSH 鉴权测试");
         }
+    }
+
+    async function handleTestAuthentication(
+        trustedFingerprint = form.hostKeyFingerprint,
+    ) {
+        if (isOperationBusy) {
+            return;
+        }
+        if (!getAuthenticationRequest(trustedFingerprint)) {
+            return;
+        }
+        if (
+            !(await ensureIdentityForAction({
+                kind: "test",
+                trustedFingerprint,
+            }))
+        ) {
+            return;
+        }
+        await runAuthenticationTest(trustedFingerprint);
+    }
+
+    function cancelIdentityPassphrase() {
+        setPendingIdentityAction(undefined);
+        setIdentityPassphrase("");
+        setIdentityUnlockError(undefined);
+        setAuthStatus(form.hostKeyFingerprint ? "trusted" : "idle");
+        setAuthMessage(
+            form.hostKeyFingerprint
+                ? "主机身份已保存，私钥仍需解锁"
+                : "私钥仍需解锁后才能测试连接",
+        );
+    }
+
+    async function handleUnlockIdentity() {
+        const action = pendingIdentityAction;
+        const identityFile = form.identityFile.trim();
+        if (!action || !identityFile || !identityPassphrase) {
+            return;
+        }
+
+        const currentPassphrase = identityPassphrase;
+        const authGeneration = authAttemptRef.current;
+        setIdentityPassphrase("");
+        setIsUnlockingIdentity(true);
+        setIdentityUnlockError(undefined);
+        try {
+            const response = await window.transmit?.unlockSshIdentity({
+                identityFile,
+                passphrase: currentPassphrase,
+            });
+            if (authAttemptRef.current !== authGeneration) {
+                return;
+            }
+            if (!response?.ok || response.status !== "ready") {
+                setIdentityUnlockError(
+                    response?.message ?? "私钥口令不正确",
+                );
+                return;
+            }
+
+            applyIdentityAccessResponse(response);
+            setPendingIdentityAction(undefined);
+            setAuthStatus(form.hostKeyFingerprint ? "trusted" : "idle");
+            setAuthMessage("私钥已在本次运行中解锁");
+
+            if (action.kind === "test") {
+                void runAuthenticationTest(action.trustedFingerprint);
+            } else if (action.kind === "destination") {
+                void runPrepareRemoteDestination(action.createIfMissing);
+            }
+        } catch (error) {
+            if (authAttemptRef.current !== authGeneration) {
+                return;
+            }
+            console.log("解锁 SSH 私钥失败", error);
+            setIdentityUnlockError("无法解锁私钥，请重试");
+        } finally {
+            setIsUnlockingIdentity(false);
+        }
+    }
+
+    async function runPrepareRemoteDestination(createIfMissing: boolean) {
+        const request = getAuthenticationRequest();
+        if (!request || isDestinationBusy) {
+            return;
+        }
+
+        const attempt = destinationAttemptRef.current + 1;
+        destinationAttemptRef.current = attempt;
+        setDestinationState(createIfMissing ? "creating" : "checking");
+        setDestinationMessage(
+            createIfMissing ? "正在创建目标目录…" : "正在检查目标目录…",
+        );
+        setLocalError(null);
+        try {
+            const response = await window.transmit?.prepareRemoteDestination({
+                ...request,
+                destination: form.dest.trim() || undefined,
+                createIfMissing,
+            });
+            if (!response) {
+                throw new Error("目标目录服务不可用");
+            }
+            if (destinationAttemptRef.current !== attempt) {
+                return;
+            }
+            const responseIdentityFile = response.identityFile;
+            if (responseIdentityFile) {
+                setForm((currentForm) => ({
+                    ...currentForm,
+                    identityFile: responseIdentityFile,
+                }));
+            }
+            if (
+                response.errorCode ===
+                    "PRIVATE_KEY_PASSPHRASE_REQUIRED" &&
+                responseIdentityFile
+            ) {
+                requestIdentityPassphrase(
+                    responseIdentityFile,
+                    { kind: "destination", createIfMissing },
+                    response.message,
+                );
+                return;
+            }
+            if (!response.ok || response.state === "not-directory") {
+                setDestinationState(
+                    response.state === "not-directory"
+                        ? "not-directory"
+                        : "error",
+                );
+                setDestinationMessage(
+                    response.message ?? "无法检查远端目标目录",
+                );
+                return;
+            }
+
+            const nextState = response.state ?? "exists";
+            setDestinationState(nextState);
+            setDestinationMessage(
+                nextState === "missing"
+                    ? "目录不存在"
+                    : nextState === "created"
+                      ? "目录已创建"
+                      : "目录存在",
+            );
+        } catch (error) {
+            if (destinationAttemptRef.current !== attempt) {
+                return;
+            }
+            console.log("检查远端目标目录失败", error);
+            setDestinationState("error");
+            setDestinationMessage("无法检查远端目标目录");
+        }
+    }
+
+    async function handlePrepareRemoteDestination(createIfMissing: boolean) {
+        if (isOperationBusy) {
+            return;
+        }
+        if (!form.hostKeyFingerprint) {
+            setDestinationState("error");
+            setDestinationMessage("请先完成 SSH 鉴权");
+            setShowAuthDetails(true);
+            return;
+        }
+        if (!getAuthenticationRequest()) {
+            return;
+        }
+        if (
+            !(await ensureIdentityForAction({
+                kind: "destination",
+                createIfMissing,
+            }))
+        ) {
+            return;
+        }
+        await runPrepareRemoteDestination(createIfMissing);
     }
 
     function handleTrustHost() {
@@ -276,18 +643,21 @@ export function TargetConfigPanel({
             ...currentForm,
             hostKeyFingerprint: observedFingerprint,
         }));
+        resetDestinationCheck();
         void handleTestAuthentication(observedFingerprint);
     }
 
     async function handleAuthorizeKey() {
         const request = getAuthenticationRequest();
-        if (!request || !password || isAuthBusy) {
+        if (!request || !password || isOperationBusy) {
             if (!password) {
                 setAuthMessage("请输入一次远端登录密码");
             }
             return;
         }
 
+        const attempt = authAttemptRef.current + 1;
+        authAttemptRef.current = attempt;
         setAuthStatus("authorizing");
         setAuthMessage("正在安全写入公钥并复验…");
         try {
@@ -299,9 +669,15 @@ export function TargetConfigPanel({
             if (!response) {
                 throw new Error("授权服务不可用");
             }
+            if (authAttemptRef.current !== attempt) {
+                return;
+            }
             applyAuthenticationResponse(response);
         } catch (error) {
             setPassword("");
+            if (authAttemptRef.current !== attempt) {
+                return;
+            }
             console.log("SSH 公钥授权失败", error);
             setAuthStatus("authentication-failed");
             setAuthMessage("授权失败，请检查密码和远端 SSH 设置");
@@ -309,6 +685,9 @@ export function TargetConfigPanel({
     }
 
     function handleSubmit() {
+        if (isOperationBusy) {
+            return;
+        }
         const name = form.name.trim();
         const host = form.host.trim();
         const port = parsePort(form.port);
@@ -362,6 +741,7 @@ export function TargetConfigPanel({
         checking: "连接中",
         untrusted: "待确认",
         "authentication-failed": "待授权",
+        "passphrase-required": "待解锁",
         authorizing: "授权中",
         connected: "连接正常",
         "host-mismatch": "身份变化",
@@ -375,7 +755,7 @@ export function TargetConfigPanel({
                 type="button"
                 aria-label="关闭配置面板"
                 onClick={onClose}
-                disabled={isSaving || isAuthBusy}
+                disabled={isOperationBusy}
             />
             <aside
                 className="target-config-panel"
@@ -393,7 +773,7 @@ export function TargetConfigPanel({
                         type="button"
                         aria-label="关闭配置面板"
                         onClick={onClose}
-                        disabled={isSaving || isAuthBusy}
+                        disabled={isOperationBusy}
                     >
                         <X size={18} />
                     </button>
@@ -402,6 +782,11 @@ export function TargetConfigPanel({
                 {mode === "import" && (
                     <p className="target-config-notice">
                         已读取 SSH config。确认连接后保存为独立设备。
+                    </p>
+                )}
+                {mode === "edit" && device?.source === "ssh-import" && (
+                    <p className="target-origin-note">
+                        导入自 SSH 配置 · 已独立保存
                     </p>
                 )}
 
@@ -425,6 +810,7 @@ export function TargetConfigPanel({
                                 onChange={(event) =>
                                     updateForm("host", event.target.value)
                                 }
+                                disabled={isOperationBusy}
                                 placeholder="192.168.1.10"
                             />
                         </label>
@@ -436,6 +822,7 @@ export function TargetConfigPanel({
                                 onChange={(event) =>
                                     updateForm("port", event.target.value)
                                 }
+                                disabled={isOperationBusy}
                                 placeholder="22"
                             />
                         </label>
@@ -449,19 +836,73 @@ export function TargetConfigPanel({
                                 onChange={(event) =>
                                     updateForm("username", event.target.value)
                                 }
+                                disabled={isOperationBusy}
                                 placeholder="例如 joknem"
                             />
                         </label>
-                        <label className="config-field">
-                            <span>目标目录</span>
+                        <div className="config-field destination-config-field">
+                            <div className="config-field-heading">
+                                <label htmlFor="target-destination">
+                                    目标目录
+                                </label>
+                                <button
+                                    className={`destination-check-action ${destinationState}`}
+                                    type="button"
+                                    onClick={() =>
+                                        void handlePrepareRemoteDestination(
+                                            destinationState === "missing",
+                                        )
+                                    }
+                                    disabled={
+                                        !form.host.trim() ||
+                                        !form.hostKeyFingerprint ||
+                                        isOperationBusy
+                                    }
+                                    title={
+                                        form.hostKeyFingerprint
+                                            ? undefined
+                                            : "请先完成 SSH 鉴权"
+                                    }
+                                >
+                                    {isDestinationBusy ? (
+                                        <LoaderCircle size={12} />
+                                    ) : destinationState === "missing" ? (
+                                        <FolderPlus size={12} />
+                                    ) : (
+                                        <FolderCheck size={12} />
+                                    )}
+                                    {destinationState === "missing"
+                                        ? "创建"
+                                        : isDestinationBusy
+                                          ? destinationState === "creating"
+                                              ? "创建中"
+                                              : "检查中"
+                                          : "检查"}
+                                </button>
+                            </div>
                             <input
+                                id="target-destination"
                                 value={form.dest}
                                 onChange={(event) =>
                                     updateForm("dest", event.target.value)
                                 }
-                                placeholder="~/inbox"
+                                disabled={isOperationBusy}
+                                placeholder="留空则使用主目录 ~/"
                             />
-                        </label>
+                            {destinationState !== "idle" && (
+                                <small
+                                    className={`destination-check-message ${destinationState}`}
+                                    role={
+                                        destinationState === "error" ||
+                                        destinationState === "not-directory"
+                                            ? "alert"
+                                            : "status"
+                                    }
+                                >
+                                    {destinationMessage}
+                                </small>
+                            )}
+                        </div>
                     </div>
 
                     <section className={`ssh-auth-card ${authStatus}`}>
@@ -521,11 +962,75 @@ export function TargetConfigPanel({
                             <button
                                 type="button"
                                 onClick={handlePickIdentity}
-                                disabled={isAuthBusy || isSaving}
+                                disabled={isOperationBusy}
                             >
                                 选择
                             </button>
                         </div>
+
+                        {pendingIdentityAction && (
+                            <div className="ssh-passphrase-unlock">
+                                <div className="ssh-passphrase-copy">
+                                    <strong>解锁私钥</strong>
+                                    <small>
+                                        {getIdentityLabel(form.identityFile)} ·
+                                        仅在本次运行中使用，不保存也不发送远端
+                                    </small>
+                                </div>
+                                <input
+                                    type="password"
+                                    value={identityPassphrase}
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    placeholder="私钥口令"
+                                    aria-label="私钥口令"
+                                    aria-invalid={Boolean(identityUnlockError)}
+                                    disabled={isUnlockingIdentity}
+                                    onChange={(event) => {
+                                        setIdentityPassphrase(
+                                            event.target.value,
+                                        );
+                                        setIdentityUnlockError(undefined);
+                                    }}
+                                    onKeyDown={(event) => {
+                                        if (event.key === "Enter") {
+                                            event.preventDefault();
+                                            void handleUnlockIdentity();
+                                        }
+                                    }}
+                                />
+                                <button
+                                    className="ssh-passphrase-submit"
+                                    type="button"
+                                    onClick={() => void handleUnlockIdentity()}
+                                    disabled={
+                                        !identityPassphrase ||
+                                        isUnlockingIdentity
+                                    }
+                                >
+                                    {isUnlockingIdentity && (
+                                        <LoaderCircle size={12} />
+                                    )}
+                                    {isUnlockingIdentity ? "解锁中" : "解锁"}
+                                </button>
+                                <button
+                                    className="ssh-passphrase-cancel"
+                                    type="button"
+                                    onClick={cancelIdentityPassphrase}
+                                    disabled={isUnlockingIdentity}
+                                >
+                                    取消
+                                </button>
+                                {identityUnlockError && (
+                                    <small
+                                        className="ssh-passphrase-error"
+                                        role="alert"
+                                    >
+                                        {identityUnlockError}
+                                    </small>
+                                )}
+                            </div>
+                        )}
 
                         {authStatus === "untrusted" &&
                             observedFingerprint && (
@@ -538,6 +1043,7 @@ export function TargetConfigPanel({
                                     <button
                                         type="button"
                                         onClick={handleTrustHost}
+                                        disabled={isOperationBusy}
                                     >
                                         确认
                                     </button>
@@ -555,6 +1061,7 @@ export function TargetConfigPanel({
                                         onChange={(event) =>
                                             setPassword(event.target.value)
                                         }
+                                        disabled={isOperationBusy}
                                         onKeyDown={(event) => {
                                             if (event.key === "Enter") {
                                                 void handleAuthorizeKey();
@@ -566,7 +1073,7 @@ export function TargetConfigPanel({
                                 <button
                                     type="button"
                                     onClick={() => void handleAuthorizeKey()}
-                                    disabled={!password}
+                                    disabled={!password || isOperationBusy}
                                 >
                                     授权公钥
                                 </button>
@@ -588,7 +1095,7 @@ export function TargetConfigPanel({
                                         onClick={() =>
                                             void handleTestAuthentication()
                                         }
-                                        disabled={isAuthBusy || isSaving}
+                                        disabled={isOperationBusy}
                                     >
                                         {authStatus === "connected"
                                             ? "重新测试"
@@ -630,7 +1137,7 @@ export function TargetConfigPanel({
                             className="delete-button"
                             type="button"
                             onClick={onDelete}
-                            disabled={isSaving || isAuthBusy}
+                            disabled={isOperationBusy}
                         >
                             <Trash2 size={16} />
                             删除设备
@@ -640,7 +1147,7 @@ export function TargetConfigPanel({
                         className="secondary-button"
                         type="button"
                         onClick={onClose}
-                        disabled={isSaving || isAuthBusy}
+                        disabled={isOperationBusy}
                     >
                         取消
                     </button>
@@ -648,7 +1155,7 @@ export function TargetConfigPanel({
                         className="primary-button"
                         type="button"
                         onClick={handleSubmit}
-                        disabled={isSaving || isAuthBusy}
+                        disabled={isOperationBusy}
                     >
                         <Save size={17} />
                         {isSaving ? "处理中" : saveText}

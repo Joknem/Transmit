@@ -5,19 +5,35 @@ import path from "node:path";
 import ssh2, {
     type Client as SshClient,
     type ConnectConfig,
+    type ParsedKey,
     type SFTPWrapper,
 } from "ssh2";
 import type {
     AuthorizeSshKeyRequest,
     SshAuthenticationRequest,
     SshAuthenticationResponse,
+    SshIdentityAccessResponse,
     SshIdentitySummary,
+    UnlockSshIdentityResponse,
 } from "./ipc.js";
+import {
+    deleteSshSessionPassphrase,
+    expandSshIdentityPath,
+    getSshSessionPassphrase,
+    setSshSessionPassphrase,
+    SshSessionCredentialsSealedError,
+} from "./ssh-session-credentials.js";
+
+export {
+    beginSshCredentialShutdown,
+    clearSshSessionCredentials,
+} from "./ssh-session-credentials.js";
 
 const { Client, utils } = ssh2;
 
-type IdentityMaterial = {
+export type SshIdentityMaterial = {
     privateKey: Buffer;
+    passphrase?: Buffer;
     publicKeyLine: string;
     summary: SshIdentitySummary;
 };
@@ -27,16 +43,22 @@ type ConnectionCandidate = {
     identity?: SshIdentitySummary;
 };
 
+type ConnectionCandidates = {
+    items: ConnectionCandidate[];
+    passphraseError?: SshPassphraseRequiredError;
+};
+
 const defaultIdentityNames = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
-function expandUserPath(filePath: string) {
-    if (filePath === "~") {
-        return os.homedir();
+export class SshPassphraseRequiredError extends Error {
+    readonly code = "PRIVATE_KEY_PASSPHRASE_REQUIRED";
+    readonly identityFile: string;
+
+    constructor(identityFile: string) {
+        super("该 SSH 私钥已加密，请输入私钥口令");
+        this.name = "SshPassphraseRequiredError";
+        this.identityFile = identityFile;
     }
-    if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
-        return path.join(os.homedir(), filePath.slice(2));
-    }
-    return path.resolve(filePath);
 }
 
 function fingerprintKey(key: Buffer) {
@@ -82,38 +104,108 @@ async function fileExists(filePath: string) {
     }
 }
 
-export async function inspectSshIdentity(
-    selectedPath: string,
-): Promise<IdentityMaterial> {
-    const resolvedPath = expandUserPath(selectedPath);
-    const publicKeyFile = resolvedPath.endsWith(".pub")
+function resolveIdentityFilePaths(selectedPath: string) {
+    const resolvedPath = expandSshIdentityPath(selectedPath);
+    const selectedPublicKey = resolvedPath.toLowerCase().endsWith(".pub");
+    const publicKeyFile = selectedPublicKey
         ? resolvedPath
         : `${resolvedPath}.pub`;
-    const identityFile = resolvedPath.endsWith(".pub")
+    const identityFile = selectedPublicKey
         ? resolvedPath.slice(0, -4)
         : resolvedPath;
+
+    return { identityFile, publicKeyFile };
+}
+
+/**
+ * Resolves the identity whose lock state should be checked before a transfer.
+ * Only a local path is returned; no key or passphrase material leaves this
+ * module. When no identity is selected, OpenSSH's standard identity priority
+ * is used.
+ */
+export async function resolveSshIdentityPathForPreflight(
+    selectedPath?: string,
+) {
+    if (selectedPath?.trim()) {
+        return resolveIdentityFilePaths(selectedPath.trim()).identityFile;
+    }
+
+    let passphraseRequiredIdentity: string | undefined;
+    for (const fileName of defaultIdentityNames) {
+        const identityFile = path.join(os.homedir(), ".ssh", fileName);
+        if (!(await fileExists(identityFile))) {
+            continue;
+        }
+        const access = await getSshIdentityStatus(identityFile);
+        if (access.ok && access.status === "ready") {
+            return access.identityFile ?? identityFile;
+        }
+        if (
+            access.status === "passphrase-required" &&
+            !passphraseRequiredIdentity
+        ) {
+            passphraseRequiredIdentity = access.identityFile ?? identityFile;
+        }
+    }
+    return passphraseRequiredIdentity;
+}
+
+function parsePrivateKey(
+    privateKey: Buffer,
+    passphrase?: Buffer,
+): ParsedKey | Error {
+    const parsedKey = utils.parseKey(privateKey, passphrase);
+    if (parsedKey instanceof Error) {
+        return parsedKey;
+    }
+    if (Array.isArray(parsedKey)) {
+        return new Error("私钥文件包含多个密钥");
+    }
+    if (!parsedKey.isPrivateKey()) {
+        return new Error("所选文件不包含私钥");
+    }
+    return parsedKey;
+}
+
+function isMissingPassphraseError(error: Error) {
+    return /encrypted.+private.+key.+(?:no passphrase|passphrase given)/i.test(
+        error.message,
+    );
+}
+
+function formatPrivateKeyError(error: Error) {
+    if (error.message === "私钥文件包含多个密钥") {
+        return error;
+    }
+    if (error.message === "所选文件不包含私钥") {
+        return error;
+    }
+    return new Error(`无法读取私钥：${error.message}`);
+}
+
+async function readIdentitySource(selectedPath: string) {
+    const { identityFile, publicKeyFile } =
+        resolveIdentityFilePaths(selectedPath);
 
     if (!(await fileExists(identityFile))) {
         throw new Error("找不到与公钥对应的私钥文件");
     }
 
     const privateKey = await fs.readFile(identityFile);
-    const parsedPrivateKey = utils.parseKey(privateKey);
-    if (
-        parsedPrivateKey instanceof Error ||
-        Array.isArray(parsedPrivateKey)
-    ) {
-        throw new Error(
-            parsedPrivateKey instanceof Error
-                ? `无法读取私钥：${parsedPrivateKey.message}`
-                : "私钥文件包含多个密钥",
-        );
-    }
-    let publicKeyInfo: ReturnType<typeof parsePublicKeyLine>;
+    return { identityFile, publicKeyFile, privateKey };
+}
 
-    if (await fileExists(publicKeyFile)) {
+async function buildIdentityMaterial(
+    source: Awaited<ReturnType<typeof readIdentitySource>>,
+    parsedPrivateKey: ParsedKey,
+    passphrase?: Buffer,
+): Promise<SshIdentityMaterial> {
+    let publicKeyInfo: ReturnType<typeof parsePublicKeyLine>;
+    const publicKeyExists = await fileExists(source.publicKeyFile);
+
+    if (publicKeyExists) {
         publicKeyInfo = parsePublicKeyLine(
-            await fs.readFile(publicKeyFile, "utf-8"),
+            await fs.readFile(source.publicKeyFile, "utf-8"),
         );
         if (!parsedPrivateKey.getPublicSSH().equals(publicKeyInfo.publicKey)) {
             throw new Error("公钥与私钥不匹配");
@@ -128,16 +220,180 @@ export async function inspectSshIdentity(
     }
 
     return {
-        privateKey,
+        privateKey: source.privateKey,
+        ...(passphrase ? { passphrase } : {}),
         publicKeyLine: publicKeyInfo.publicKeyLine,
         summary: {
-            identityFile,
-            ...(await fileExists(publicKeyFile) ? { publicKeyFile } : {}),
+            identityFile: source.identityFile,
+            ...(publicKeyExists
+                ? { publicKeyFile: source.publicKeyFile }
+                : {}),
             algorithm: publicKeyInfo.algorithm,
             fingerprint: fingerprintKey(publicKeyInfo.publicKey),
-            label: path.basename(identityFile),
+            label: path.basename(source.identityFile),
         },
     };
+}
+
+export async function loadSshIdentityForConnection(
+    selectedPath: string,
+): Promise<SshIdentityMaterial> {
+    const source = await readIdentitySource(selectedPath);
+    const parsedWithoutPassphrase = parsePrivateKey(source.privateKey);
+    if (!(parsedWithoutPassphrase instanceof Error)) {
+        // An identity replaced with an unencrypted key must not retain a secret.
+        await deleteSshSessionPassphrase(source.identityFile);
+        return buildIdentityMaterial(source, parsedWithoutPassphrase);
+    }
+    if (!isMissingPassphraseError(parsedWithoutPassphrase)) {
+        throw formatPrivateKeyError(parsedWithoutPassphrase);
+    }
+
+    const passphrase = await getSshSessionPassphrase(source.identityFile);
+    if (!passphrase) {
+        throw new SshPassphraseRequiredError(source.identityFile);
+    }
+
+    const parsedWithPassphrase = parsePrivateKey(
+        source.privateKey,
+        passphrase,
+    );
+    if (parsedWithPassphrase instanceof Error) {
+        await deleteSshSessionPassphrase(source.identityFile);
+        throw new SshPassphraseRequiredError(source.identityFile);
+    }
+    return buildIdentityMaterial(
+        source,
+        parsedWithPassphrase,
+        passphrase,
+    );
+}
+
+export const inspectSshIdentity = loadSshIdentityForConnection;
+
+function accessErrorResponse(
+    identityFile: string,
+    error: unknown,
+): SshIdentityAccessResponse {
+    if (error instanceof SshPassphraseRequiredError) {
+        return {
+            ok: false,
+            status: "passphrase-required",
+            identityFile: error.identityFile,
+            message: error.message,
+        };
+    }
+    return {
+        ok: false,
+        status: "error",
+        identityFile,
+        message: error instanceof Error ? error.message : "无法读取 SSH 私钥",
+    };
+}
+
+export async function getSshIdentityStatus(
+    identityFile: string,
+): Promise<SshIdentityAccessResponse> {
+    const resolvedIdentityFile =
+        resolveIdentityFilePaths(identityFile).identityFile;
+    try {
+        const identity = await loadSshIdentityForConnection(identityFile);
+        return {
+            ok: true,
+            status: "ready",
+            identityFile: identity.summary.identityFile,
+            identity: identity.summary,
+        };
+    } catch (error) {
+        return accessErrorResponse(resolvedIdentityFile, error);
+    }
+}
+
+export async function unlockSshIdentity(
+    identityFile: string,
+    passphrase: string,
+): Promise<UnlockSshIdentityResponse> {
+    const resolvedIdentityFile =
+        resolveIdentityFilePaths(identityFile).identityFile;
+    if (!passphrase || passphrase.length > 4096) {
+        return {
+            ok: false,
+            status: "passphrase-required",
+            identityFile: resolvedIdentityFile,
+            message: passphrase ? "私钥口令过长" : "请输入私钥口令",
+        };
+    }
+
+    const temporaryPassphrase = Buffer.from(passphrase, "utf-8");
+    try {
+        const source = await readIdentitySource(identityFile);
+        const parsedWithoutPassphrase = parsePrivateKey(source.privateKey);
+        if (!(parsedWithoutPassphrase instanceof Error)) {
+            await deleteSshSessionPassphrase(source.identityFile);
+            const identity = await buildIdentityMaterial(
+                source,
+                parsedWithoutPassphrase,
+            );
+            return {
+                ok: true,
+                status: "ready",
+                identityFile: identity.summary.identityFile,
+                identity: identity.summary,
+                message: "该私钥无需口令",
+            };
+        }
+        if (!isMissingPassphraseError(parsedWithoutPassphrase)) {
+            throw formatPrivateKeyError(parsedWithoutPassphrase);
+        }
+
+        const parsedWithPassphrase = parsePrivateKey(
+            source.privateKey,
+            temporaryPassphrase,
+        );
+        if (parsedWithPassphrase instanceof Error) {
+            return {
+                ok: false,
+                status: "passphrase-required",
+                identityFile: source.identityFile,
+                message: "私钥口令不正确，请重试",
+            };
+        }
+
+        // Validate the optional .pub file before retaining the passphrase.
+        await buildIdentityMaterial(
+            source,
+            parsedWithPassphrase,
+            temporaryPassphrase,
+        );
+        await setSshSessionPassphrase(
+            source.identityFile,
+            temporaryPassphrase,
+        );
+        // Re-read after caching so a key replaced during unlock cannot be
+        // reported as ready under the new file signature.
+        const identity = await loadSshIdentityForConnection(
+            source.identityFile,
+        );
+        return {
+            ok: true,
+            status: "ready",
+            identityFile: identity.summary.identityFile,
+            identity: identity.summary,
+            message: "私钥已在本次会话中解锁",
+        };
+    } catch (error) {
+        if (error instanceof SshSessionCredentialsSealedError) {
+            return {
+                ok: false,
+                status: "error",
+                identityFile: resolvedIdentityFile,
+                message: error.message,
+            };
+        }
+        return accessErrorResponse(resolvedIdentityFile, error);
+    } finally {
+        temporaryPassphrase.fill(0);
+    }
 }
 
 async function getPreferredIdentity(identityFile?: string) {
@@ -145,17 +401,27 @@ async function getPreferredIdentity(identityFile?: string) {
         return inspectSshIdentity(identityFile.trim());
     }
 
+    let passphraseError: SshPassphraseRequiredError | undefined;
     for (const fileName of defaultIdentityNames) {
         const candidatePath = path.join(os.homedir(), ".ssh", fileName);
         if (await fileExists(candidatePath)) {
             try {
                 return await inspectSshIdentity(candidatePath);
-            } catch {
+            } catch (error) {
+                if (
+                    error instanceof SshPassphraseRequiredError &&
+                    !passphraseError
+                ) {
+                    passphraseError = error;
+                }
                 // Try the next conventional identity.
             }
         }
     }
 
+    if (passphraseError) {
+        throw passphraseError;
+    }
     throw new Error("没有找到可用的 SSH 密钥，请先选择私钥");
 }
 
@@ -174,7 +440,7 @@ function createBaseConfig(
     };
 }
 
-function connectOnce(config: ConnectConfig, password?: string) {
+function connectOnce(config: ConnectConfig, remotePassword?: string) {
     return new Promise<SshClient>((resolve, reject) => {
         const client = new Client();
         let settled = false;
@@ -185,11 +451,11 @@ function connectOnce(config: ConnectConfig, password?: string) {
             }
         };
 
-        if (password) {
+        if (remotePassword) {
             client.on(
                 "keyboard-interactive",
                 (_name, _instructions, _language, prompts, finish) => {
-                    finish(prompts.map(() => password));
+                    finish(prompts.map(() => remotePassword));
                 },
             );
         }
@@ -213,18 +479,24 @@ function connectOnce(config: ConnectConfig, password?: string) {
 async function createKeyCandidates(
     request: SshAuthenticationRequest,
     hostVerifier: (key: Buffer) => boolean,
-) {
+): Promise<ConnectionCandidates> {
     const baseConfig = createBaseConfig(request, hostVerifier);
     const candidates: ConnectionCandidate[] = [];
 
     if (request.identityFile?.trim()) {
         const identity = await inspectSshIdentity(request.identityFile.trim());
-        return [
-            {
-                config: { ...baseConfig, privateKey: identity.privateKey },
+        return {
+            items: [{
+                config: {
+                    ...baseConfig,
+                    privateKey: identity.privateKey,
+                    ...(identity.passphrase
+                        ? { passphrase: identity.passphrase }
+                        : {}),
+                },
                 identity: identity.summary,
-            },
-        ];
+            }],
+        };
     }
 
     if (process.env.SSH_AUTH_SOCK) {
@@ -233,6 +505,7 @@ async function createKeyCandidates(
         });
     }
 
+    let passphraseError: SshPassphraseRequiredError | undefined;
     for (const fileName of defaultIdentityNames) {
         const identityPath = path.join(os.homedir(), ".ssh", fileName);
         if (!(await fileExists(identityPath))) {
@@ -241,15 +514,46 @@ async function createKeyCandidates(
         try {
             const identity = await inspectSshIdentity(identityPath);
             candidates.push({
-                config: { ...baseConfig, privateKey: identity.privateKey },
+                config: {
+                    ...baseConfig,
+                    privateKey: identity.privateKey,
+                    ...(identity.passphrase
+                        ? { passphrase: identity.passphrase }
+                        : {}),
+                },
                 identity: identity.summary,
             });
-        } catch {
+        } catch (error) {
+            if (
+                error instanceof SshPassphraseRequiredError &&
+                !passphraseError
+            ) {
+                passphraseError = error;
+            }
             // Ignore unusable defaults so another identity can still work.
         }
     }
 
-    return candidates.length > 0 ? candidates : [{ config: baseConfig }];
+    if (candidates.length === 0 && passphraseError) {
+        throw passphraseError;
+    }
+    return {
+        items: candidates.length > 0 ? candidates : [{ config: baseConfig }],
+        ...(passphraseError ? { passphraseError } : {}),
+    };
+}
+
+function passphraseRequiredResponse(
+    error: SshPassphraseRequiredError,
+    hostKeyFingerprint?: string,
+): SshAuthenticationResponse {
+    return {
+        ok: false,
+        status: "passphrase-required",
+        ...(hostKeyFingerprint ? { hostKeyFingerprint } : {}),
+        identityFile: error.identityFile,
+        message: error.message,
+    };
 }
 
 function getConnectionMessage(error: unknown) {
@@ -305,10 +609,16 @@ export async function testSshAuthentication(
     }
 
     let lastError: unknown;
-    let candidates: ConnectionCandidate[];
+    let candidates: ConnectionCandidates;
     try {
         candidates = await createKeyCandidates(request, hostVerifier);
     } catch (error) {
+        if (error instanceof SshPassphraseRequiredError) {
+            return passphraseRequiredResponse(
+                error,
+                observedFingerprint ?? expectedFingerprint,
+            );
+        }
         return {
             ok: false,
             status: "error",
@@ -316,7 +626,7 @@ export async function testSshAuthentication(
         };
     }
 
-    for (const candidate of candidates) {
+    for (const candidate of candidates.items) {
         try {
             const client = await connectOnce(candidate.config);
             client.end();
@@ -341,6 +651,13 @@ export async function testSshAuthentication(
                 };
             }
         }
+    }
+
+    if (candidates.passphraseError) {
+        return passphraseRequiredResponse(
+            candidates.passphraseError,
+            observedFingerprint ?? expectedFingerprint,
+        );
     }
 
     return {
@@ -504,7 +821,11 @@ export async function authorizeSshKey(
         client = undefined;
 
         const verification = await testSshAuthentication({
-            ...request,
+            host: request.host,
+            ...(request.port !== undefined ? { port: request.port } : {}),
+            ...(request.username !== undefined
+                ? { username: request.username }
+                : {}),
             identityFile: identity.summary.identityFile,
             hostKeyFingerprint: expectedFingerprint,
         });
@@ -526,6 +847,12 @@ export async function authorizeSshKey(
                 hostKeyFingerprint: observedFingerprint,
                 message: "主机指纹已变化，未发送密码",
             };
+        }
+        if (error instanceof SshPassphraseRequiredError) {
+            return passphraseRequiredResponse(
+                error,
+                observedFingerprint ?? expectedFingerprint,
+            );
         }
         return {
             ok: false,

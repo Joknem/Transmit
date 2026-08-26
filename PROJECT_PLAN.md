@@ -1,212 +1,132 @@
 # Transmit 项目规划
 
-## 1. 项目目标
+## 1. 项目定位
 
-Transmit 的目标是做成一个优雅、简洁、适合个人和少数朋友使用的局域网文件传输桌面应用。
+Transmit 是个人自用的 SSH/SFTP 文件传输应用。当前优先维护 Windows 与 macOS 桌面端，目标是让自己的 PC、Mac 和远程设备之间传输文件足够可靠、清晰、顺手。
 
-当前阶段重点是打磨 Electron + React + TypeScript 桌面端，建立清晰的界面状态、组件边界和 Electron IPC 边界。
+当前不以公开发布、账号体系、团队协作、自动更新或应用商店上架为目标。手机端和多端同步属于后续能力，不能以牺牲桌面端可靠性为代价提前扩张。
 
-当前已经接入 SSH/SFTP 字节流发送，能够反馈真实进度和速度，并支持暂停、继续、取消与失败原因展示。
+## 2. 当前基线
 
-## 2. 当前状态
+当前版本：`0.3.5`
 
-当前仓库保留：
+技术栈：
 
-- Electron 桌面窗口。
-- React + TypeScript 前端。
-- 远程目标卡片。
-- 文件选择区域。
-- 拖拽文件到目标设备的交互原型。
-- 传输队列和基础传输状态。
-- Electron main 读取用户数据目录中的版本化 `config.json`。
-- 手动添加、编辑和删除远程目标。
-- 用户主动从 `~/.ssh/config` 一次性导入 OpenSSH 目标。
-- 使用 SSH/SFTP 顺序发送文件，并用远端临时文件避免留下不完整的最终文件。
-- 支持拖入文件夹、确认后递归扫描，并在远端重建原有目录结构。
-- 通过 SFTP 浏览远端目录并下载文件到用户选择的本机目录。
-- 上传和下载都采用临时文件，并在同名冲突时自动保留副本。
-- 设备面板内完成主机指纹确认、密钥选择、连接测试和一次性密码公钥授权。
+- Electron
+- React + TypeScript
+- Vite
+- ssh2 / SFTP
+- Vitest
+- electron-builder
 
-当前仓库不再包含：
+已经完成的桌面能力：
 
-- 旧 Python 核心。
-- 旧 PySide GUI。
-- Python CLI。
-- Python 项目依赖配置。
+- 手动管理远程设备，并可按需从 `~/.ssh/config` 一次性导入。
+- 通过稳定 UUID 保存设备，Transmit 的版本化 JSON 是唯一设备数据源。
+- 主机指纹确认、SSH agent、默认私钥、手动密钥选择和一次性密码授权公钥。
+- 加密私钥仅在当前应用会话中解锁，口令不进入配置、历史、日志或恢复账本。
+- 上传、远端浏览、文件与文件夹递归下载，并保留目录结构和空目录。
+- 拖拽文件夹前汇总确认，跳过符号链接和不可读取项目。
+- 剪贴板图片粘贴为受管 PNG 文件，复用普通发送、校验与恢复链路。
+- 真实字节进度、速度、等待、暂停、继续、取消、失败和完整性校验状态。
+- 单批 2 个 worker、进程级 4 个活动槽位的受控并发。
+- `.part` 临时文件、稳定目标路径、断点续传和应用重启后的人工恢复。
+- 大小校验与可选 SHA-256 校验，同名目标自动保留带序号副本。
+- 版本化配置、历史和恢复账本的原子写入、备份与损坏隔离。
+- 已脱敏的本地诊断日志。
+- 发送、接收、历史三段式界面和一体化无边框桌面窗口。
+- 发送页双栏工作台：设备、文件入口、队列、最近传输、常用位置和设备概览。
+- Windows 安装版/便携版和 macOS DMG/ZIP 打包配置。
 
-## 3. 技术路线
-
-当前阶段采用：
-
-- 桌面壳：Electron
-- 前端：React + TypeScript
-- 构建工具：Vite
-- 图标：lucide-react
-- 配置文件：`app.getPath("userData")/config.json`
-
-设计原则：
-
-- React 只负责界面、状态和用户交互。
-- preload 只暴露小而明确的安全 API。
-- Electron main 负责读取本机配置和后续本机能力。
-- React 不直接读取任意本机文件，也不直接执行系统命令。
-- 真实传输层位于 Electron main，React 只通过 preload IPC 操作任务。
-
-## 4. 目录结构
+## 3. 架构边界
 
 ```text
-transmit/
-  PROJECT_PLAN.md
-  README.md
-  AGENTS.md
-
-  desktop/
-    package.json
-    electron/
-      main.ts
-      preload.ts
-    src/
-      App.tsx
-      main.tsx
-      components/
-      styles/
-
-  docs/
-  tests/
-```
-
-## 5. 模块职责
-
-### 5.1 React renderer
-
-位置：`desktop/src/`
-
-职责：
-
-- 渲染主界面。
-- 管理 `devices`、`pickedFiles`、`transfers` 等 UI 状态。
-- 处理文件选择、拖拽、队列显示、取消按钮等用户交互。
-- 通过 `window.transmit.*` 调用 preload 暴露的 API。
-
-### 5.2 preload
-
-位置：`desktop/electron/preload.ts`
-
-职责：
-
-- 使用 `contextBridge` 暴露安全 API。
-- 使用 `ipcRenderer.invoke(...)` 调用 Electron main。
-- 不直接承载复杂业务逻辑。
-
-示例边界：
-
-```text
-window.transmit.listTargets()
-window.transmit.checkTargets()
-window.transmit.sendFiles(...)
-```
-
-### 5.3 Electron main
-
-位置：`desktop/electron/main.ts`
-
-职责：
-
-- 创建桌面窗口。
-- 注册 IPC handler。
-- 读取目标配置。
-- 负责目标检测、SSH 配置发现、配置写入和本机传输能力。
-
-### 5.4 配置
-
-目标配置文件：
-
-```text
-app.getPath("userData")/config.json
-```
-
-示例：
-
-```json
-{
-  "version": 1,
-  "targets": [
-    {
-      "id": "uuid",
-      "name": "Transformer",
-      "type": "pc",
-      "host": "10.17.25.102",
-      "port": 22,
-      "destination": "~/inbox",
-      "source": "manual"
-    }
-  ]
-}
-```
-
-## 6. 调用链设计
-
-读取目标列表：
-
-```text
-App.tsx
-  -> window.transmit.listTargets()
-  -> preload.ts
-  -> ipcRenderer.invoke("targets:list")
-  -> main.ts
-  -> 读取用户数据目录中的 config.json
-  -> 返回 Device[]
-  -> App.tsx setDevices(...)
-```
-
-发送文件：
-
-```text
-用户拖拽文件到设备卡片
-  -> App.tsx 收集文件和目标设备
-  -> window.transmit.sendFiles(...)
-  -> preload.ts
+React renderer
+  -> preload 业务 API
+  -> Electron IPC
   -> Electron main
-  -> Electron main 建立 SSH/SFTP 字节流
-  -> 传输进度事件返回 React
-  -> 更新传输队列
+  -> 本机文件系统 / SSH / SFTP / 持久化
 ```
 
-## 7. 功能路线图
+约束：
 
-### 当前阶段
+- React 只负责界面、状态和用户交互，不直接读取任意本机文件或执行系统命令。
+- preload 只暴露小而明确的业务 API，不承载复杂业务逻辑。
+- Electron main 负责路径校验、配置、凭据生命周期、传输和持久化。
+- renderer 传入的 IPC 数据必须在 main 边界重新验证。
+- 密码、私钥内容和私钥口令不得进入配置、历史、恢复账本或诊断日志。
+- 中断恢复必须复用稳定的最终路径、临时路径和目录布局，不能重新分配导致文件漂移。
 
-- 清理旧 Python 架构。
-- 稳定 Electron + React 项目结构。
-- 从配置文件渲染目标设备。
-- 刷新按钮触发目标状态检测。
-- 完善传输队列的前端状态。
-- 梳理 `useEffect`、`useRef`、IPC、preload 类型声明。
-- 明确 `sendFiles` 请求结构。
-- 建立 `transfer:update` 进度事件订阅通道。
-- 精简为发送、接收、历史三段式导航。
-- 持久化传输终态，并提供历史列表和清空能力。
-- 接收页支持设备选择、远端目录浏览、本机目录选择和真实下载。
-- 传输队列提升为发送、接收和历史页共享的底部抽屉。
-- 发送支持点击在线设备或拖拽两种方式；历史支持方向和结果筛选。
+关键数据位于 `app.getPath("userData")`：
 
-### 下一阶段
+```text
+config.json             设备配置
+history.json            传输历史
+transfers.json          未完成任务和恢复信息
+backups/                最近有效备份
+recovery/               损坏数据隔离副本
+logs/                   脱敏诊断日志
+clipboard-images/       受管剪贴板图片源文件
+```
 
-- 增加目标目录检查和创建能力。
-- 增加加密私钥口令的会话级输入。
-- 为大量任务增加并发数控制。
-- 完善目标来源管理能力。
+## 4. 下一阶段
 
-### 后续增强
+### 阶段 A：桌面端收尾与真机验证
 
-- 传输并发控制。
-- 打包发布。
-- 自动更新。
+- 在 Windows 与 macOS 上分别验证安装、首次启动、升级覆盖和卸载保留数据。
+- 覆盖大量小文件、大文件、中文路径、深层目录和同名冲突。
+- 覆盖断网、SSH 服务重启、电脑休眠/唤醒和应用强制退出。
+- 检查高 DPI、不同窗口尺寸、键盘焦点和无鼠标操作。
+- 继续收敛 `App.tsx` 中过重的状态和流程，但不引入不必要的全局状态库。
 
-## 8. 发布前检查
+完成标准：两端日常使用不依赖开发环境，核心传输失败能恢复或给出明确、可操作的原因。
 
-- 不提交本机配置文件。
-- 不提交私钥、密码或凭据。
-- 不提交临时测试文件。
-- `cd desktop && npm run build` 通过。
-- UI 变更由 Agent 运行 `npm run build` 做自动验证，不调用浏览器控制技能；实际视觉验收由用户在 Electron 窗口中完成。
+### 阶段 B：个人数据迁移与多端同步设计
+
+- 先定义可迁移的数据边界：设备配置、已确认指纹、偏好和历史是否分别同步。
+- 私钥、密码、私钥口令、运行日志和 `.part` 文件不得进入同步数据。
+- 设计配置导出/导入与冲突处理，再评估是否需要自动同步。
+- 自动同步优先考虑个人可控存储，不先建设公共账号服务。
+
+完成标准：可以安全地把非敏感配置迁移到另一台 PC/Mac，且不会复制本机私钥或泄露凭据。
+
+### 阶段 C：手机伴侣端
+
+- 桌面数据格式稳定后再定义手机端范围。
+- 优先考虑设备发现、查看任务和向已授权桌面端发送文件。
+- 不直接照搬桌面端 SSH 私钥管理方式。
+
+## 5. 暂不实施
+
+- 公开注册与多人账号体系。
+- 公共云端保存私钥或密码。
+- 应用商店发布、自动更新和遥测平台。
+- Redux、Zustand 等仅为“看起来完整”而引入的状态库。
+- 与当前个人传输目标无关的社交或团队功能。
+
+## 6. 验证与打包
+
+```bash
+cd desktop
+npm install
+npm run verify
+```
+
+Windows：
+
+```bash
+npm run dist:win
+```
+
+macOS（必须在 macOS 上运行）：
+
+```bash
+npm run dist:mac
+```
+
+提交前检查：
+
+- 自动化测试、TypeScript、Electron main 和 Vite 构建全部通过。
+- 不提交 `out/`、`dist/`、`dist-electron/`、日志、运行数据或本机配置。
+- 不提交私钥、密码、口令、主机私有信息或临时文件。
+- UI 变更由用户在 Electron 窗口中实际验收，不调用项目不具备的浏览器控制流程。

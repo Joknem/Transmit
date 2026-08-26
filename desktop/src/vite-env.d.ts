@@ -3,6 +3,7 @@ import type {
     AuthorizeSshKeyRequest,
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
+    CaptureClipboardImageResponse,
     ClearTransferHistoryResponse,
     CreateTargetRequest,
     CreateTargetResponse,
@@ -11,15 +12,19 @@ import type {
     DiscardRecoverableTransfersRequest,
     DownloadFilesRequest,
     DownloadFilesResponse,
+    GetSshIdentityStatusRequest,
     InspectDroppedPathsRequest,
     InspectDroppedPathsResponse,
     ListRecoverableTransfersResponse,
     OpenLocalPathRequest,
     OpenLocalPathResponse,
+    PickFilesRequest,
     PickSshIdentityResponse,
     PickDownloadDirectoryResponse,
     PrepareRemoteDownloadRequest,
     PrepareRemoteDownloadResponse,
+    PrepareRemoteDestinationRequest,
+    PrepareRemoteDestinationResponse,
     RecoverTransfersRequest,
     SendFilesRequest,
     SendFilesResponse,
@@ -29,6 +34,9 @@ import type {
     TransferControlResponse,
     TransferHistoryItem,
     TransferProgressEvent,
+    SshIdentityAccessResponse,
+    UnlockSshIdentityRequest,
+    UnlockSshIdentityResponse,
     UpdateTargetRequest,
     UpdateTargetResponse,
 } from "../electron/ipc";
@@ -42,7 +50,8 @@ declare global {
             listTargets: () => Promise<Device[]>;
             checkTargets: () => Promise<Device[]>;
             listSshCandidates: () => Promise<Device[]>;
-            pickFiles: () => Promise<PickedFile[]>;
+            pickFiles: (request?: PickFilesRequest) => Promise<PickedFile[]>;
+            captureClipboardImage: () => Promise<CaptureClipboardImageResponse>;
             getPathForFile: (file: File) => string;
             inspectDroppedPaths: (
                 request: InspectDroppedPathsRequest,
@@ -57,12 +66,21 @@ declare global {
                 request: DeleteTargetRequest,
             ) => Promise<DeleteTargetResponse>;
             pickSshIdentity: () => Promise<PickSshIdentityResponse>;
+            getSshIdentityStatus: (
+                request: GetSshIdentityStatusRequest,
+            ) => Promise<SshIdentityAccessResponse>;
+            unlockSshIdentity: (
+                request: UnlockSshIdentityRequest,
+            ) => Promise<UnlockSshIdentityResponse>;
             testSshAuthentication: (
                 request: SshAuthenticationRequest,
             ) => Promise<SshAuthenticationResponse>;
             authorizeSshKey: (
                 request: AuthorizeSshKeyRequest,
             ) => Promise<SshAuthenticationResponse>;
+            prepareRemoteDestination: (
+                request: PrepareRemoteDestinationRequest,
+            ) => Promise<PrepareRemoteDestinationResponse>;
             sendFiles: (request: SendFilesRequest) => Promise<SendFilesResponse>;
             browseRemoteDirectory: (
                 request: BrowseRemoteDirectoryRequest,

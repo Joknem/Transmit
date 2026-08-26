@@ -55,6 +55,7 @@ history.json
 transfers.json
 backups/
 recovery/
+clipboard-images/
 *.bak
 *.corrupt-*
 *.part

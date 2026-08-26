@@ -6,6 +6,7 @@ export type TransferErrorCode =
     | "CONNECTION_TIMEOUT"
     | "CONNECTION_LOST"
     | "PRIVATE_KEY_UNREADABLE"
+    | "PRIVATE_KEY_PASSPHRASE_REQUIRED"
     | "SOURCE_NOT_FOUND"
     | "DESTINATION_NOT_FOUND"
     | "SOURCE_CHANGED"
@@ -252,6 +253,23 @@ export function classifyTransferError(
             : "";
 
     if (
+        stringCode === "PRIVATE_KEY_PASSPHRASE_REQUIRED" ||
+        includesAny(message, [
+            "private key passphrase required",
+            "私钥已加密，请先解锁",
+            "私钥口令",
+        ])
+    ) {
+        return createInfo(
+            "PRIVATE_KEY_PASSPHRASE_REQUIRED",
+            "configuration",
+            "connect",
+            true,
+            "私钥已加密，请解锁本次会话后继续",
+        );
+    }
+
+    if (
         message.includes("host denied") ||
         includesAny(message, [
             "host key mismatch",
@@ -347,6 +365,7 @@ export function classifyTransferError(
     }
 
     if (
+        stringCode === "INVALID_PATH" ||
         includesAny(message, [
             "相对路径无效",
             "保存位置无效",

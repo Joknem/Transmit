@@ -21,6 +21,8 @@ import type {
     DownloadDirectoryPayload,
     DownloadFilesRequest,
     DownloadFilesResponse,
+    PrepareRemoteDestinationRequest,
+    PrepareRemoteDestinationResponse,
     PrepareRemoteDownloadRequest,
     PrepareRemoteDownloadResponse,
     RemoteDirectoryEntry,
@@ -37,7 +39,11 @@ import {
     RemoteDownloadLimitError,
     RemoteDownloadRootError,
 } from "./remote-tree.js";
-import { fingerprintHostKey } from "./ssh-auth.js";
+import {
+    fingerprintHostKey,
+    loadSshIdentityForConnection,
+    SshPassphraseRequiredError,
+} from "./ssh-auth.js";
 import {
     classifyTransferError,
     TransferIntegrityError,
@@ -50,6 +56,11 @@ import {
     parseTransferRelativePath,
     sanitizeLocalPathSegment,
 } from "./transfer-paths.js";
+import {
+    AsyncMutex,
+    processTransferScheduler,
+    type TransferSchedulerPermit,
+} from "./transfer-scheduler.js";
 
 type EmitTransferUpdate = (update: TransferProgressEvent) => void;
 
@@ -86,8 +97,14 @@ export type TransferReliabilityOptions = {
 };
 
 type TransferBatch = {
+    id: string;
     controls: TransferControl[];
     client?: Client;
+    pathMutex: AsyncMutex;
+    finalPathOwners: Map<string, string>;
+    temporaryPathOwners: Map<string, string>;
+    pathReservationErrors: Map<string, Error>;
+    ensuredRemoteDirectories: Set<string>;
 };
 
 type PausedChunk = {
@@ -164,6 +181,18 @@ type TransferControl = {
 const transferControls = new Map<string, TransferControl>();
 const defaultIdentityFiles = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
+function createTransferBatch(): TransferBatch {
+    return {
+        id: crypto.randomUUID(),
+        controls: [],
+        pathMutex: new AsyncMutex(),
+        finalPathOwners: new Map(),
+        temporaryPathOwners: new Map(),
+        pathReservationErrors: new Map(),
+        ensuredRemoteDirectories: new Set(),
+    };
+}
+
 type SshConnectionRequest = {
     host: string;
     port?: number;
@@ -172,17 +201,10 @@ type SshConnectionRequest = {
     hostKeyFingerprint?: string;
 };
 
-function expandUserPath(filePath: string) {
-    if (filePath === "~") {
-        return os.homedir();
-    }
-
-    if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
-        return path.join(os.homedir(), filePath.slice(2));
-    }
-
-    return filePath;
-}
+type SshConnectCandidates = {
+    configs: ConnectConfig[];
+    deferredPassphraseError?: SshPassphraseRequiredError;
+};
 
 function emitControlUpdate(
     control: TransferControl,
@@ -237,23 +259,6 @@ function isStopped(control: TransferControl) {
     return isCanceled(control) || isInterrupted(control);
 }
 
-function appendInterruptedControls(
-    controls: TransferControl[],
-    interruptedFiles: string[],
-) {
-    const knownNames = new Set(interruptedFiles);
-    controls.forEach((control) => {
-        if (!isInterrupted(control)) {
-            return;
-        }
-        const displayName = control.file.relativePath ?? control.file.name;
-        if (!knownNames.has(displayName)) {
-            knownNames.add(displayName);
-            interruptedFiles.push(displayName);
-        }
-    });
-}
-
 function getInterruptionError() {
     const error = Object.assign(new Error("SSH 连接已关闭"), {
         code: "ECONNRESET",
@@ -266,32 +271,73 @@ function getInterruptionError() {
     };
 }
 
+function interruptBatchTransfers(batch: TransferBatch) {
+    const { error, classified } = getInterruptionError();
+    batch.controls.forEach((control) => {
+        if (
+            control.status !== "waiting" &&
+            control.status !== "running" &&
+            control.status !== "paused" &&
+            control.status !== "verifying"
+        ) {
+            return;
+        }
+        const wasWaiting = control.status === "waiting";
+        control.speedBytesPerSecond = 0;
+        emitControlUpdate(control, "interrupted", classified);
+        if (wasWaiting) {
+            processTransferScheduler.revoke(control.file.id);
+        } else {
+            processTransferScheduler.cancel(control.file.id);
+        }
+        control.resumeWaiting?.();
+        control.pauseGate?.abortFlow(error);
+        control.readStream?.destroy(error);
+        control.remoteStream?.destroy(error);
+    });
+}
+
 export function isTransferActive(transferId: string) {
     return transferControls.has(transferId);
 }
 
 async function readDefaultIdentities() {
-    const identities: Buffer[] = [];
+    const identities: Awaited<
+        ReturnType<typeof loadSshIdentityForConnection>
+    >[] = [];
+    let passphraseError: SshPassphraseRequiredError | undefined;
 
     for (const fileName of defaultIdentityFiles) {
+        const identityPath = path.join(os.homedir(), ".ssh", fileName);
         try {
-            identities.push(
-                await fs.readFile(path.join(os.homedir(), ".ssh", fileName)),
-            );
+            await fs.access(identityPath);
         } catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
-            if (code !== "ENOENT") {
-                throw error;
+            if (code === "ENOENT") {
+                continue;
             }
+            throw error;
+        }
+
+        try {
+            identities.push(await loadSshIdentityForConnection(identityPath));
+        } catch (error) {
+            if (
+                error instanceof SshPassphraseRequiredError &&
+                !passphraseError
+            ) {
+                passphraseError = error;
+            }
+            // A different default identity or the SSH agent may still work.
         }
     }
 
-    return identities;
+    return { identities, passphraseError };
 }
 
 async function createConnectConfigs(
     request: SshConnectionRequest,
-): Promise<ConnectConfig[]> {
+): Promise<SshConnectCandidates> {
     const baseConfig: ConnectConfig = {
         host: request.host,
         port: request.port ?? 22,
@@ -309,62 +355,90 @@ async function createConnectConfigs(
     };
 
     if (request.identityFile?.trim()) {
-        const identityPath = expandUserPath(request.identityFile.trim());
+        const agentConfigs: ConnectConfig[] = process.env.SSH_AUTH_SOCK
+            ? [{ ...baseConfig, agent: process.env.SSH_AUTH_SOCK }]
+            : [];
         try {
-            const privateKey = await fs.readFile(identityPath);
-            return [
-                {
-                    ...baseConfig,
-                    privateKey,
-                    ...(process.env.SSH_AUTH_SOCK
-                        ? { agent: process.env.SSH_AUTH_SOCK }
-                        : {}),
-                },
-            ];
-        } catch (error) {
-            const classified = classifyTransferError(error, {
-                phase: "connect",
-                location: "local",
-                operation: "read",
-                resource: "identity",
-            });
-            throw new Error(
-                `无法读取私钥 ${identityPath}：${classified.message}`,
-                { cause: error },
+            const identity = await loadSshIdentityForConnection(
+                request.identityFile.trim(),
             );
+            return {
+                configs: [
+                    ...agentConfigs,
+                    {
+                        ...baseConfig,
+                        privateKey: identity.privateKey,
+                        ...(identity.passphrase
+                            ? { passphrase: identity.passphrase }
+                            : {}),
+                    },
+                ],
+            };
+        } catch (error) {
+            if (
+                error instanceof SshPassphraseRequiredError &&
+                agentConfigs.length > 0
+            ) {
+                return {
+                    configs: agentConfigs,
+                    deferredPassphraseError: error,
+                };
+            }
+            throw error;
         }
     }
 
-    const identities = await readDefaultIdentities();
+    const { identities, passphraseError } = await readDefaultIdentities();
     const configs: ConnectConfig[] = [];
     if (process.env.SSH_AUTH_SOCK) {
         configs.push({ ...baseConfig, agent: process.env.SSH_AUTH_SOCK });
     }
-    identities.forEach((privateKey) => {
-        configs.push({ ...baseConfig, privateKey });
+    identities.forEach((identity) => {
+        configs.push({
+            ...baseConfig,
+            privateKey: identity.privateKey,
+            ...(identity.passphrase
+                ? { passphrase: identity.passphrase }
+                : {}),
+        });
     });
 
-    return configs.length > 0 ? configs : [baseConfig];
+    return {
+        configs: configs.length > 0 ? configs : [baseConfig],
+        ...(passphraseError
+            ? { deferredPassphraseError: passphraseError }
+            : {}),
+    };
 }
 
 function connectSsh(config: ConnectConfig, batch: TransferBatch) {
     return new Promise<Client>((resolve, reject) => {
         const client = new Client();
+        let ready = false;
         batch.client = client;
-        client.once("ready", () => resolve(client));
+        client.once("ready", () => {
+            ready = true;
+            resolve(client);
+        });
         client.once("error", reject);
-        client.once("close", () => reject(new Error("SSH 连接已关闭")));
+        client.once("close", () => {
+            if (ready) {
+                interruptBatchTransfers(batch);
+                return;
+            }
+            reject(new Error("SSH 连接已关闭"));
+        });
         client.connect(config);
     });
 }
 
 async function connectSshWithFallback(
-    configs: ConnectConfig[],
+    candidates: SshConnectCandidates,
     batch: TransferBatch,
 ) {
     let lastError: unknown;
 
-    for (const config of configs) {
+    for (const config of candidates.configs) {
         if (batch.controls.length > 0 && batch.controls.every(isStopped)) {
             throw new Error("用户取消了传输");
         }
@@ -377,7 +451,11 @@ async function connectSshWithFallback(
         }
     }
 
-    throw lastError ?? new Error("无法建立 SSH 连接");
+    throw (
+        candidates.deferredPassphraseError ??
+        lastError ??
+        new Error("无法建立 SSH 连接")
+    );
 }
 
 function openSftp(client: Client) {
@@ -523,6 +601,22 @@ function isMissingRemotePath(error: unknown) {
     );
 }
 
+function createRemoteNotDirectoryError(remotePath: string) {
+    return Object.assign(new Error(`远端路径不是目录：${remotePath}`), {
+        code: "INVALID_PATH",
+        remoteNotDirectory: true as const,
+    });
+}
+
+function isRemoteNotDirectoryError(error: unknown) {
+    return (
+        typeof error === "object" &&
+        error !== null &&
+        "remoteNotDirectory" in error &&
+        error.remoteNotDirectory === true
+    );
+}
+
 async function ensureRemoteDirectory(
     sftp: SFTPWrapper,
     remoteDirectory: string,
@@ -535,13 +629,32 @@ async function ensureRemoteDirectory(
         try {
             const attributes = await getRemoteAttributes(sftp, currentPath);
             if (!attributes.isDirectory()) {
-                throw new Error(`远端路径不是目录：${currentPath}`);
+                throw createRemoteNotDirectoryError(currentPath);
             }
         } catch (error) {
             if (!isMissingRemotePath(error)) {
                 throw error;
             }
-            await createRemoteDirectory(sftp, currentPath);
+            try {
+                await createRemoteDirectory(sftp, currentPath);
+            } catch (createError) {
+                let attributes: Awaited<
+                    ReturnType<typeof getRemoteAttributes>
+                >;
+                try {
+                    attributes = await getRemoteAttributes(
+                        sftp,
+                        currentPath,
+                    );
+                } catch {
+                    // Preserve the mkdir failure when the follow-up stat fails.
+                    throw createError;
+                }
+                if (attributes.isDirectory()) {
+                    continue;
+                }
+                throw createRemoteNotDirectoryError(currentPath);
+            }
         }
     }
 }
@@ -562,6 +675,7 @@ async function createAvailableRemotePath(
     sftp: SFTPWrapper,
     remoteDirectory: string,
     fileName: string,
+    isReserved: (candidate: string) => boolean = () => false,
 ) {
     const safeName = path.posix.basename(fileName);
     const extension = path.posix.extname(safeName);
@@ -569,7 +683,10 @@ async function createAvailableRemotePath(
     let candidate = path.posix.join(remoteDirectory, safeName);
     let copyIndex = 1;
 
-    while (await remotePathExists(sftp, candidate)) {
+    while (
+        isReserved(candidate) ||
+        (await remotePathExists(sftp, candidate))
+    ) {
         candidate = path.posix.join(
             remoteDirectory,
             `${baseName} (${copyIndex})${extension}`,
@@ -577,6 +694,97 @@ async function createAvailableRemotePath(
         copyIndex += 1;
     }
     return candidate;
+}
+
+function normalizeRemoteReservationPath(remotePath: string) {
+    return path.posix.normalize(remotePath);
+}
+
+function normalizeLocalReservationPath(localPath: string) {
+    const normalized = path.resolve(localPath);
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function createPathReservationConflictError() {
+    return Object.assign(
+        new Error("批次内多个任务使用了同一个目标或临时路径"),
+        { code: "EEXIST", skipTransferCleanup: true as const },
+    );
+}
+
+function skipsTransferCleanup(error: unknown) {
+    return (
+        typeof error === "object" &&
+        error !== null &&
+        "skipTransferCleanup" in error &&
+        error.skipTransferCleanup === true
+    );
+}
+
+function reserveBatchPath(
+    batch: TransferBatch,
+    kind: "final" | "temporary",
+    reservationPath: string,
+    taskId: string,
+) {
+    const targetOwners =
+        kind === "final"
+            ? batch.finalPathOwners
+            : batch.temporaryPathOwners;
+    const otherOwners =
+        kind === "final"
+            ? batch.temporaryPathOwners
+            : batch.finalPathOwners;
+    const targetOwner = targetOwners.get(reservationPath);
+    const otherOwner = otherOwners.get(reservationPath);
+    if (
+        (targetOwner !== undefined && targetOwner !== taskId) ||
+        otherOwner !== undefined
+    ) {
+        throw createPathReservationConflictError();
+    }
+    targetOwners.set(reservationPath, taskId);
+}
+
+function reserveInitialCheckpointPaths(
+    batch: TransferBatch,
+    controls: TransferControl[],
+    reliability: TransferReliabilityOptions | undefined,
+    direction: TransferCheckpoint["direction"],
+) {
+    const normalizePath =
+        direction === "send"
+            ? normalizeRemoteReservationPath
+            : normalizeLocalReservationPath;
+    controls.forEach((control) => {
+        const checkpoint = reliability?.checkpoints?.find(
+            (item) => item.taskId === control.file.id,
+        );
+        if (!checkpoint || checkpoint.direction !== direction) {
+            return;
+        }
+        try {
+            reserveBatchPath(
+                batch,
+                "final",
+                normalizePath(checkpoint.finalPath),
+                control.file.id,
+            );
+            reserveBatchPath(
+                batch,
+                "temporary",
+                normalizePath(checkpoint.temporaryPath),
+                control.file.id,
+            );
+        } catch (error) {
+            batch.pathReservationErrors.set(
+                control.file.id,
+                error instanceof Error
+                    ? error
+                    : createPathReservationConflictError(),
+            );
+        }
+    });
 }
 
 function renameRemoteFile(
@@ -832,11 +1040,169 @@ function waitUntilTransferCanStart(control: TransferControl) {
     });
 }
 
+function isTerminal(control: TransferControl) {
+    return (
+        control.status === "complete" ||
+        control.status === "failed" ||
+        control.status === "canceled" ||
+        control.status === "interrupted"
+    );
+}
+
+class TransferRescheduleError extends Error {}
+
+async function waitForScheduledTransfer(
+    control: TransferControl,
+    permit: TransferSchedulerPermit,
+) {
+    if (permit.released) {
+        throw new TransferRescheduleError();
+    }
+    await waitUntilTransferCanStart(control);
+    control.resumeWaiting = undefined;
+    if (permit.released) {
+        throw new TransferRescheduleError();
+    }
+    if (isCanceled(control)) {
+        throw new Error("用户取消了传输");
+    }
+    if (isInterrupted(control)) {
+        throw getInterruptionError().error;
+    }
+}
+
+async function runScheduledTransfer(
+    control: TransferControl,
+    operation: (permit: TransferSchedulerPermit) => Promise<void>,
+) {
+    while (!isTerminal(control)) {
+        await waitUntilTransferCanStart(control);
+        control.resumeWaiting = undefined;
+        if (isTerminal(control)) {
+            return;
+        }
+
+        const permit = await processTransferScheduler.acquire(
+            control.batch.id,
+            control.file.id,
+        );
+        if (!permit) {
+            continue;
+        }
+
+        if (control.status === "paused" || isTerminal(control)) {
+            permit.release();
+            continue;
+        }
+
+        control.lastSampleAt = Date.now();
+        control.lastSampleBytes = control.transferredBytes;
+        try {
+            await operation(permit);
+        } catch (error) {
+            if (error instanceof TransferRescheduleError) {
+                continue;
+            }
+            throw error;
+        } finally {
+            permit.release();
+        }
+        return;
+    }
+}
+
+async function runTransferWorkers(
+    controls: TransferControl[],
+    operation: (control: TransferControl) => Promise<void>,
+) {
+    let nextIndex = 0;
+    const workerCount = Math.min(2, controls.length);
+    await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+            while (nextIndex < controls.length) {
+                const control = controls[nextIndex];
+                nextIndex += 1;
+                await operation(control);
+            }
+        }),
+    );
+}
+
+function isBatchPathReserved(batch: TransferBatch, reservationPath: string) {
+    return (
+        batch.finalPathOwners.has(reservationPath) ||
+        batch.temporaryPathOwners.has(reservationPath)
+    );
+}
+
+async function resolveUploadTransferPaths(
+    sftp: SFTPWrapper,
+    remoteDirectory: string,
+    control: TransferControl,
+    initialCheckpoint: TransferCheckpoint | undefined,
+) {
+    return control.batch.pathMutex.runExclusive(async () => {
+        const reservationError = control.batch.pathReservationErrors.get(
+            control.file.id,
+        );
+        if (reservationError) {
+            throw reservationError;
+        }
+
+        const relativeUploadPath = resolveRelativeUploadPath(control.file);
+        const relativeDirectory = path.posix.dirname(relativeUploadPath);
+        const requestedDirectory =
+            relativeDirectory === "."
+                ? remoteDirectory
+                : path.posix.join(remoteDirectory, relativeDirectory);
+        const remotePath =
+            initialCheckpoint?.finalPath ??
+            (await createAvailableRemotePath(
+                sftp,
+                requestedDirectory,
+                path.posix.basename(relativeUploadPath),
+                (candidate) =>
+                    isBatchPathReserved(
+                        control.batch,
+                        normalizeRemoteReservationPath(candidate),
+                    ),
+            ));
+        const remoteName = path.posix.basename(remotePath);
+        const remoteTemporaryPath =
+            initialCheckpoint?.temporaryPath ??
+            path.posix.join(
+                path.posix.dirname(remotePath),
+                `.${remoteName}.transmit-${control.file.id.replaceAll(/[^a-zA-Z0-9-]/g, "")}.part`,
+            );
+
+        assertRemotePathWithinBase(remoteDirectory, remotePath);
+        assertRemotePathWithinBase(remoteDirectory, remoteTemporaryPath);
+        reserveBatchPath(
+            control.batch,
+            "final",
+            normalizeRemoteReservationPath(remotePath),
+            control.file.id,
+        );
+        reserveBatchPath(
+            control.batch,
+            "temporary",
+            normalizeRemoteReservationPath(remoteTemporaryPath),
+            control.file.id,
+        );
+
+        const targetDirectory = path.posix.dirname(remotePath);
+        if (!control.batch.ensuredRemoteDirectories.has(targetDirectory)) {
+            await ensureRemoteDirectory(sftp, targetDirectory);
+            control.batch.ensuredRemoteDirectories.add(targetDirectory);
+        }
+        return { remotePath, remoteTemporaryPath };
+    });
+}
+
 async function sendOneFile(
     sftp: SFTPWrapper,
     remoteDirectory: string,
     control: TransferControl,
-    ensuredRemoteDirectories: Set<string>,
     verification: TransferVerification,
     reliability?: TransferReliabilityOptions,
 ) {
@@ -879,32 +1245,13 @@ async function sendOneFile(
     };
     assertSourceMatches(expectedSource, currentSource);
 
-    const relativeUploadPath = resolveRelativeUploadPath(control.file);
-    const relativeDirectory = path.posix.dirname(relativeUploadPath);
-    const targetDirectory =
-        relativeDirectory === "."
-            ? remoteDirectory
-            : path.posix.join(remoteDirectory, relativeDirectory);
-    if (!ensuredRemoteDirectories.has(targetDirectory)) {
-        await ensureRemoteDirectory(sftp, targetDirectory);
-        ensuredRemoteDirectories.add(targetDirectory);
-    }
-    const remotePath =
-        initialCheckpoint?.finalPath ??
-        (await createAvailableRemotePath(
+    const { remotePath, remoteTemporaryPath } =
+        await resolveUploadTransferPaths(
             sftp,
-            targetDirectory,
-            path.posix.basename(relativeUploadPath),
-        ));
-    const remoteName = path.posix.basename(remotePath);
-    const remoteTemporaryPath =
-        initialCheckpoint?.temporaryPath ??
-        path.posix.join(
-            path.posix.dirname(remotePath),
-            `.${remoteName}.transmit-${control.file.id.replaceAll(/[^a-zA-Z0-9-]/g, "")}.part`,
+            remoteDirectory,
+            control,
+            initialCheckpoint,
         );
-    assertRemotePathWithinBase(remoteDirectory, remotePath);
-    assertRemotePathWithinBase(remoteDirectory, remoteTemporaryPath);
     control.transferredBytes = Math.min(
         expectedSource.size,
         Math.max(0, initialCheckpoint?.transferredBytes ?? 0),
@@ -920,41 +1267,249 @@ async function sendOneFile(
         ),
     );
 
-    try {
-        const temporaryExists = await remotePathExists(
+    if (isCanceled(control)) {
+        const cleanupCompleted = await removeRemoteFile(
             sftp,
             remoteTemporaryPath,
         );
-        if (initialCheckpoint) {
-            const finalExists = await remotePathExists(sftp, remotePath);
-            if (finalExists) {
-                if (temporaryExists) {
+        await reportCleanup(reliability, control, cleanupCompleted);
+        return;
+    }
+    if (isInterrupted(control)) {
+        return;
+    }
+
+    await runScheduledTransfer(control, async (permit) => {
+        try {
+            await waitForScheduledTransfer(control, permit);
+
+            const temporaryExists = await remotePathExists(
+                sftp,
+                remoteTemporaryPath,
+            );
+            if (initialCheckpoint) {
+                const finalExists = await remotePathExists(sftp, remotePath);
+                if (finalExists) {
+                    if (temporaryExists) {
+                        throw createDestinationConflictError();
+                    }
+                    const finalAttributes = await getRemoteAttributes(
+                        sftp,
+                        remotePath,
+                    );
+                    if (
+                        finalAttributes.isFile() &&
+                        finalAttributes.size === expectedSource.size
+                    ) {
+                        await waitForScheduledTransfer(control, permit);
+                        if (verification === "sha256") {
+                            emitControlUpdate(control, "verifying");
+                            await verifySha256(
+                                hashLocalFile(control.file.path),
+                                hashRemoteFile(sftp, remotePath),
+                            );
+                        }
+                        if (isCanceled(control)) {
+                            await reportCleanup(reliability, control, true);
+                            return;
+                        }
+                        if (isInterrupted(control)) {
+                            return;
+                        }
+                        assertSourceMatches(
+                            expectedSource,
+                            await getLocalSourceSnapshot(control.file.path),
+                        );
+                        control.transferredBytes = expectedSource.size;
+                        await persistCheckpoint(
+                            reliability,
+                            createCheckpoint(
+                                control,
+                                "send",
+                                remotePath,
+                                remoteTemporaryPath,
+                                expectedSource,
+                                true,
+                            ),
+                        );
+                        await reportCleanup(reliability, control, true);
+                        emitControlUpdate(control, "complete");
+                        return;
+                    }
                     throw createDestinationConflictError();
                 }
-                const finalAttributes = await getRemoteAttributes(
+            }
+
+            let resumeOffset = 0;
+            if (temporaryExists) {
+                const temporaryAttributes = await getRemoteAttributes(
                     sftp,
-                    remotePath,
+                    remoteTemporaryPath,
                 );
-                if (finalAttributes.isFile() && finalAttributes.size === expectedSource.size) {
-                    if (verification === "sha256") {
-                        emitControlUpdate(control, "verifying");
-                        await verifySha256(
-                            hashLocalFile(control.file.path),
-                            hashRemoteFile(sftp, remotePath),
-                        );
+                if (!temporaryAttributes.isFile()) {
+                    throw new Error("断点状态无效：远端临时路径不是文件");
+                }
+                resumeOffset = temporaryAttributes.size;
+            }
+            if (resumeOffset > expectedSource.size) {
+                throw new Error("临时文件大于源文件，断点状态无效");
+            }
+
+            control.transferredBytes = resumeOffset;
+            await persistCheckpoint(
+                reliability,
+                createCheckpoint(
+                    control,
+                    "send",
+                    remotePath,
+                    remoteTemporaryPath,
+                    expectedSource,
+                ),
+            );
+            await waitForScheduledTransfer(control, permit);
+
+            if (resumeOffset < expectedSource.size || !temporaryExists) {
+                const readStream = createReadStream(control.file.path, {
+                    start: resumeOffset,
+                });
+                const remoteStream = sftp.createWriteStream(
+                    remoteTemporaryPath,
+                    {
+                        flags: temporaryExists ? "r+" : "w",
+                        mode: 0o644,
+                        ...(temporaryExists ? { start: resumeOffset } : {}),
+                    },
+                );
+                control.started = true;
+                control.readStream = readStream;
+                control.remoteStream = remoteStream;
+                control.speedBytesPerSecond = 0;
+                control.lastSampleAt = Date.now();
+                control.lastSampleBytes = control.transferredBytes;
+                const pauseGate = new TransferPauseGate((chunk) => {
+                    control.transferredBytes += chunk.length;
+                    const now = Date.now();
+                    const elapsed = now - control.lastSampleAt;
+
+                    if (elapsed >= 200) {
+                        const currentSpeed =
+                            ((control.transferredBytes -
+                                control.lastSampleBytes) *
+                                1000) /
+                            elapsed;
+                        control.speedBytesPerSecond =
+                            control.speedBytesPerSecond === 0
+                                ? currentSpeed
+                                : control.speedBytesPerSecond * 0.6 +
+                                  currentSpeed * 0.4;
+                        control.lastSampleAt = now;
+                        control.lastSampleBytes = control.transferredBytes;
+                        emitControlUpdate(control);
                     }
-                    if (isCanceled(control)) {
-                        await reportCleanup(reliability, control, true);
-                        return;
+                });
+                control.pauseGate = pauseGate;
+                emitControlUpdate(control, "running");
+                await pipeline(readStream, pauseGate, remoteStream);
+            }
+
+            await waitForScheduledTransfer(control, permit);
+
+            if (isCanceled(control)) {
+                const cleanupCompleted = await removeRemoteFile(
+                    sftp,
+                    remoteTemporaryPath,
+                );
+                await reportCleanup(reliability, control, cleanupCompleted);
+                return;
+            }
+            if (isInterrupted(control)) {
+                return;
+            }
+
+            assertSourceMatches(
+                expectedSource,
+                await getLocalSourceSnapshot(control.file.path),
+            );
+            const temporaryAttributes = await getRemoteAttributes(
+                sftp,
+                remoteTemporaryPath,
+            );
+            assertMatchingSize(temporaryAttributes.size, expectedSource.size);
+            control.transferredBytes = expectedSource.size;
+
+            await waitForScheduledTransfer(control, permit);
+            if (verification === "sha256") {
+                emitControlUpdate(control, "verifying");
+                await verifySha256(
+                    hashLocalFile(control.file.path),
+                    hashRemoteFile(sftp, remoteTemporaryPath),
+                );
+                assertSourceMatches(
+                    expectedSource,
+                    await getLocalSourceSnapshot(control.file.path),
+                );
+            }
+
+            if (isCanceled(control)) {
+                const cleanupCompleted = await removeRemoteFile(
+                    sftp,
+                    remoteTemporaryPath,
+                );
+                await reportCleanup(reliability, control, cleanupCompleted);
+                return;
+            }
+            if (isInterrupted(control)) {
+                return;
+            }
+
+            await waitForScheduledTransfer(control, permit);
+            if (await remotePathExists(sftp, remotePath)) {
+                throw createDestinationConflictError();
+            }
+
+            await renameRemoteFile(sftp, remoteTemporaryPath, remotePath);
+            control.speedBytesPerSecond = 0;
+            await persistCheckpoint(
+                reliability,
+                createCheckpoint(
+                    control,
+                    "send",
+                    remotePath,
+                    remoteTemporaryPath,
+                    expectedSource,
+                    true,
+                ),
+            );
+            await reportCleanup(reliability, control, true);
+            emitControlUpdate(control, "complete");
+        } catch (error) {
+            if (error instanceof TransferRescheduleError) {
+                throw error;
+            }
+            if (isCanceled(control)) {
+                const cleanupCompleted = await removeRemoteFile(
+                    sftp,
+                    remoteTemporaryPath,
+                );
+                await reportCleanup(reliability, control, cleanupCompleted);
+                return;
+            }
+
+            const wasAlreadyInterrupted = isInterrupted(control);
+            const classified = wasAlreadyInterrupted
+                ? getInterruptionError().classified
+                : classifyTransferError(error, {
+                      direction: "send",
+                      phase: "transfer",
+                  });
+            control.speedBytesPerSecond = 0;
+            if (classified.retryable) {
+                try {
+                    if (await remotePathExists(sftp, remoteTemporaryPath)) {
+                        control.transferredBytes = (
+                            await getRemoteAttributes(sftp, remoteTemporaryPath)
+                        ).size;
                     }
-                    if (isInterrupted(control)) {
-                        return;
-                    }
-                    assertSourceMatches(
-                        expectedSource,
-                        await getLocalSourceSnapshot(control.file.path),
-                    );
-                    control.transferredBytes = expectedSource.size;
                     await persistCheckpoint(
                         reliability,
                         createCheckpoint(
@@ -963,209 +1518,32 @@ async function sendOneFile(
                             remotePath,
                             remoteTemporaryPath,
                             expectedSource,
-                            true,
                         ),
                     );
-                    await reportCleanup(reliability, control, true);
-                    emitControlUpdate(control, "complete");
-                    return;
+                } catch {
+                    // The next attempt reconciles the checkpoint with remote stat.
                 }
-                throw createDestinationConflictError();
-            }
-        }
-
-        let resumeOffset = 0;
-        if (temporaryExists) {
-            const temporaryAttributes = await getRemoteAttributes(
-                sftp,
-                remoteTemporaryPath,
-            );
-            if (!temporaryAttributes.isFile()) {
-                throw new Error("断点状态无效：远端临时路径不是文件");
-            }
-            resumeOffset = temporaryAttributes.size;
-        }
-        if (resumeOffset > expectedSource.size) {
-            throw new Error("临时文件大于源文件，断点状态无效");
-        }
-
-        control.transferredBytes = resumeOffset;
-        await persistCheckpoint(
-            reliability,
-            createCheckpoint(
-                control,
-                "send",
-                remotePath,
-                remoteTemporaryPath,
-                expectedSource,
-            ),
-        );
-
-        if (resumeOffset < expectedSource.size || !temporaryExists) {
-            const readStream = createReadStream(control.file.path, {
-                start: resumeOffset,
-            });
-            const remoteStream = sftp.createWriteStream(remoteTemporaryPath, {
-                flags: temporaryExists ? "r+" : "w",
-                mode: 0o644,
-                ...(temporaryExists ? { start: resumeOffset } : {}),
-            });
-            control.started = true;
-            control.readStream = readStream;
-            control.remoteStream = remoteStream;
-            control.speedBytesPerSecond = 0;
-            control.lastSampleAt = Date.now();
-            control.lastSampleBytes = control.transferredBytes;
-            const pauseGate = new TransferPauseGate((chunk) => {
-                control.transferredBytes += chunk.length;
-                const now = Date.now();
-                const elapsed = now - control.lastSampleAt;
-
-                if (elapsed >= 200) {
-                    const currentSpeed =
-                        ((control.transferredBytes -
-                            control.lastSampleBytes) *
-                            1000) /
-                        elapsed;
-                    control.speedBytesPerSecond =
-                        control.speedBytesPerSecond === 0
-                            ? currentSpeed
-                            : control.speedBytesPerSecond * 0.6 +
-                              currentSpeed * 0.4;
-                    control.lastSampleAt = now;
-                    control.lastSampleBytes = control.transferredBytes;
-                    emitControlUpdate(control);
-                }
-            });
-            control.pauseGate = pauseGate;
-            emitControlUpdate(control, "running");
-            await pipeline(readStream, pauseGate, remoteStream);
-        }
-
-        if (isCanceled(control)) {
-            const cleanupCompleted = await removeRemoteFile(
-                sftp,
-                remoteTemporaryPath,
-            );
-            await reportCleanup(reliability, control, cleanupCompleted);
-            return;
-        }
-        if (isInterrupted(control)) {
-            return;
-        }
-
-        assertSourceMatches(
-            expectedSource,
-            await getLocalSourceSnapshot(control.file.path),
-        );
-        const temporaryAttributes = await getRemoteAttributes(
-            sftp,
-            remoteTemporaryPath,
-        );
-        assertMatchingSize(temporaryAttributes.size, expectedSource.size);
-        control.transferredBytes = expectedSource.size;
-
-        if (verification === "sha256") {
-            emitControlUpdate(control, "verifying");
-            await verifySha256(
-                hashLocalFile(control.file.path),
-                hashRemoteFile(sftp, remoteTemporaryPath),
-            );
-            assertSourceMatches(
-                expectedSource,
-                await getLocalSourceSnapshot(control.file.path),
-            );
-        }
-
-        if (isCanceled(control)) {
-            const cleanupCompleted = await removeRemoteFile(
-                sftp,
-                remoteTemporaryPath,
-            );
-            await reportCleanup(reliability, control, cleanupCompleted);
-            return;
-        }
-        if (isInterrupted(control)) {
-            return;
-        }
-
-        if (await remotePathExists(sftp, remotePath)) {
-            throw createDestinationConflictError();
-        }
-
-        await renameRemoteFile(sftp, remoteTemporaryPath, remotePath);
-        control.speedBytesPerSecond = 0;
-        await persistCheckpoint(
-            reliability,
-            createCheckpoint(
-                control,
-                "send",
-                remotePath,
-                remoteTemporaryPath,
-                expectedSource,
-                true,
-            ),
-        );
-        await reportCleanup(reliability, control, true);
-        emitControlUpdate(control, "complete");
-    } catch (error) {
-        if (isCanceled(control)) {
-            const cleanupCompleted = await removeRemoteFile(
-                sftp,
-                remoteTemporaryPath,
-            );
-            await reportCleanup(reliability, control, cleanupCompleted);
-            return;
-        }
-
-        const wasAlreadyInterrupted = isInterrupted(control);
-        const classified = wasAlreadyInterrupted
-            ? getInterruptionError().classified
-            : classifyTransferError(error, {
-                  direction: "send",
-                  phase: "transfer",
-              });
-        control.speedBytesPerSecond = 0;
-        if (classified.retryable) {
-            try {
-                if (await remotePathExists(sftp, remoteTemporaryPath)) {
-                    control.transferredBytes = (
-                        await getRemoteAttributes(sftp, remoteTemporaryPath)
-                    ).size;
-                }
-                await persistCheckpoint(
-                    reliability,
-                    createCheckpoint(
-                        control,
-                        "send",
-                        remotePath,
-                        remoteTemporaryPath,
-                        expectedSource,
-                    ),
+            } else {
+                const cleanupCompleted = await removeRemoteFile(
+                    sftp,
+                    remoteTemporaryPath,
                 );
-            } catch {
-                // The next attempt reconciles the checkpoint with remote stat.
+                await reportCleanup(reliability, control, cleanupCompleted);
             }
-        } else {
-            const cleanupCompleted = await removeRemoteFile(
-                sftp,
-                remoteTemporaryPath,
-            );
-            await reportCleanup(reliability, control, cleanupCompleted);
+            if (!wasAlreadyInterrupted) {
+                emitControlUpdate(
+                    control,
+                    classified.retryable ? "interrupted" : "failed",
+                    classified,
+                );
+            }
+            throw error;
+        } finally {
+            control.readStream = undefined;
+            control.pauseGate = undefined;
+            control.remoteStream = undefined;
         }
-        if (!wasAlreadyInterrupted) {
-            emitControlUpdate(
-                control,
-                classified.retryable ? "interrupted" : "failed",
-                classified,
-            );
-        }
-        throw error;
-    } finally {
-        control.readStream = undefined;
-        control.pauseGate = undefined;
-        control.remoteStream = undefined;
-    }
+    });
 }
 
 async function pathExists(filePath: string) {
@@ -1324,6 +1702,7 @@ async function cleanupUnreportedDownloadControl(
 async function createAvailableLocalPath(
     localDirectory: string,
     fileName: string,
+    isReserved: (candidate: string) => boolean = () => false,
 ) {
     const safeName = sanitizeLocalPathSegment(path.basename(fileName));
     const extension = path.extname(safeName);
@@ -1331,7 +1710,7 @@ async function createAvailableLocalPath(
     let candidate = path.join(localDirectory, safeName);
     let copyIndex = 1;
 
-    while (await pathExists(candidate)) {
+    while (isReserved(candidate) || (await pathExists(candidate))) {
         candidate = path.join(
             localDirectory,
             `${baseName} (${copyIndex})${extension}`,
@@ -1494,9 +1873,14 @@ async function resolveDownloadLocalPath(
     localDirectory: string,
     control: TransferControl,
     directoryLayout: DownloadDirectoryLayout,
+    isReserved: (candidate: string) => boolean = () => false,
 ) {
     if (!control.file.folderGroupId) {
-        return createAvailableLocalPath(localDirectory, control.file.name);
+        return createAvailableLocalPath(
+            localDirectory,
+            control.file.name,
+            isReserved,
+        );
     }
     if (!control.file.relativePath) {
         throw new Error("下载文件缺少相对路径");
@@ -1515,9 +1899,65 @@ async function resolveDownloadLocalPath(
     const localPath = await createAvailableLocalPath(
         parentLocalPath,
         segments[segments.length - 1],
+        isReserved,
     );
     assertPathWithinBase(localDirectory, localPath);
     return localPath;
+}
+
+async function resolveDownloadTransferPaths(
+    localDirectory: string,
+    control: TransferControl,
+    directoryLayout: DownloadDirectoryLayout,
+    initialCheckpoint: TransferCheckpoint | undefined,
+) {
+    return control.batch.pathMutex.runExclusive(async () => {
+        const reservationError = control.batch.pathReservationErrors.get(
+            control.file.id,
+        );
+        if (reservationError) {
+            throw reservationError;
+        }
+
+        const localPath =
+            initialCheckpoint?.finalPath ??
+            (await resolveDownloadLocalPath(
+                localDirectory,
+                control,
+                directoryLayout,
+                (candidate) =>
+                    isBatchPathReserved(
+                        control.batch,
+                        normalizeLocalReservationPath(candidate),
+                    ),
+            ));
+        const temporaryName = path.basename(localPath);
+        const temporaryPath =
+            initialCheckpoint?.temporaryPath ??
+            path.join(
+                path.dirname(localPath),
+                `.${temporaryName}.transmit-${control.file.id.replaceAll(/[^a-zA-Z0-9-]/g, "")}.part`,
+            );
+
+        if (!path.isAbsolute(localPath) || !path.isAbsolute(temporaryPath)) {
+            throw new Error("断点状态无效：本机下载路径无效");
+        }
+        assertPathWithinBase(localDirectory, localPath);
+        assertPathWithinBase(localDirectory, temporaryPath);
+        reserveBatchPath(
+            control.batch,
+            "final",
+            normalizeLocalReservationPath(localPath),
+            control.file.id,
+        );
+        reserveBatchPath(
+            control.batch,
+            "temporary",
+            normalizeLocalReservationPath(temporaryPath),
+            control.file.id,
+        );
+        return { localPath, temporaryPath };
+    });
 }
 
 async function downloadOneFile(
@@ -1568,25 +2008,12 @@ async function downloadOneFile(
     };
     assertSourceMatches(expectedSource, currentSource);
 
-    const localPath =
-        initialCheckpoint?.finalPath ??
-        (await resolveDownloadLocalPath(
-            localDirectory,
-            control,
-            directoryLayout,
-        ));
-    const temporaryName = path.basename(localPath);
-    const temporaryPath =
-        initialCheckpoint?.temporaryPath ??
-        path.join(
-            path.dirname(localPath),
-            `.${temporaryName}.transmit-${control.file.id.replaceAll(/[^a-zA-Z0-9-]/g, "")}.part`,
-        );
-    if (!path.isAbsolute(localPath) || !path.isAbsolute(temporaryPath)) {
-        throw new Error("断点状态无效：本机下载路径无效");
-    }
-    assertPathWithinBase(localDirectory, localPath);
-    assertPathWithinBase(localDirectory, temporaryPath);
+    const { localPath, temporaryPath } = await resolveDownloadTransferPaths(
+        localDirectory,
+        control,
+        directoryLayout,
+        initialCheckpoint,
+    );
     control.transferredBytes = Math.min(
         expectedSource.size,
         Math.max(0, initialCheckpoint?.transferredBytes ?? 0),
@@ -1602,242 +2029,260 @@ async function downloadOneFile(
         ),
     );
 
-    try {
-        const temporaryExists = await pathExists(temporaryPath);
-        if (initialCheckpoint && (await pathExists(localPath))) {
-            if (temporaryExists) {
-                throw createDestinationConflictError();
-            }
-            let finalSize: number;
-            try {
-                finalSize = await getLocalFileSize(localPath);
-            } catch {
-                throw createDestinationConflictError();
-            }
-            if (finalSize === expectedSource.size) {
-                if (verification === "sha256") {
-                    emitControlUpdate(control, "verifying");
-                    await verifySha256(
-                        hashRemoteFile(sftp, control.file.path),
-                        hashLocalFile(localPath),
-                    );
+    if (isCanceled(control)) {
+        const cleanupCompleted = await removeLocalTemporaryFile(temporaryPath);
+        await reportCleanup(reliability, control, cleanupCompleted);
+        return;
+    }
+    if (isInterrupted(control)) {
+        return;
+    }
+
+    await runScheduledTransfer(control, async (permit) => {
+        try {
+            await waitForScheduledTransfer(control, permit);
+
+            const temporaryExists = await pathExists(temporaryPath);
+            if (initialCheckpoint && (await pathExists(localPath))) {
+                if (temporaryExists) {
+                    throw createDestinationConflictError();
                 }
-                if (isCanceled(control)) {
-                    await reportCleanup(reliability, control, true);
-                    return;
+                let finalSize: number;
+                try {
+                    finalSize = await getLocalFileSize(localPath);
+                } catch {
+                    throw createDestinationConflictError();
                 }
-                if (isInterrupted(control)) {
-                    return;
-                }
-                assertSourceMatches(
-                    expectedSource,
-                    getRemoteSourceSnapshot(
-                        await getRemoteAttributes(sftp, control.file.path),
-                    ),
-                );
-                control.transferredBytes = expectedSource.size;
-                await persistCheckpoint(
-                    reliability,
-                    createCheckpoint(
-                        control,
-                        "receive",
-                        localPath,
-                        temporaryPath,
+                if (finalSize === expectedSource.size) {
+                    await waitForScheduledTransfer(control, permit);
+                    if (verification === "sha256") {
+                        emitControlUpdate(control, "verifying");
+                        await verifySha256(
+                            hashRemoteFile(sftp, control.file.path),
+                            hashLocalFile(localPath),
+                        );
+                    }
+                    if (isCanceled(control)) {
+                        await reportCleanup(reliability, control, true);
+                        return;
+                    }
+                    if (isInterrupted(control)) {
+                        return;
+                    }
+                    assertSourceMatches(
                         expectedSource,
-                        true,
-                    ),
-                );
-                await reportCleanup(reliability, control, true);
-                emitControlUpdate(control, "complete");
+                        getRemoteSourceSnapshot(
+                            await getRemoteAttributes(sftp, control.file.path),
+                        ),
+                    );
+                    control.transferredBytes = expectedSource.size;
+                    await persistCheckpoint(
+                        reliability,
+                        createCheckpoint(
+                            control,
+                            "receive",
+                            localPath,
+                            temporaryPath,
+                            expectedSource,
+                            true,
+                        ),
+                    );
+                    await reportCleanup(reliability, control, true);
+                    emitControlUpdate(control, "complete");
+                    return;
+                }
+                throw createDestinationConflictError();
+            }
+
+            const resumeOffset = temporaryExists
+                ? await getLocalFileSize(temporaryPath)
+                : 0;
+            if (resumeOffset > expectedSource.size) {
+                throw new Error("临时文件大于源文件，断点状态无效");
+            }
+
+            control.transferredBytes = resumeOffset;
+            await persistCheckpoint(
+                reliability,
+                createCheckpoint(
+                    control,
+                    "receive",
+                    localPath,
+                    temporaryPath,
+                    expectedSource,
+                ),
+            );
+            await waitForScheduledTransfer(control, permit);
+
+            if (resumeOffset < expectedSource.size || !temporaryExists) {
+                const remoteStream = sftp.createReadStream(control.file.path, {
+                    start: resumeOffset,
+                });
+                const localStream = createWriteStream(temporaryPath, {
+                    flags: temporaryExists ? "r+" : "wx",
+                    mode: 0o644,
+                    ...(temporaryExists ? { start: resumeOffset } : {}),
+                });
+                control.started = true;
+                control.readStream = remoteStream;
+                control.remoteStream = localStream;
+                control.speedBytesPerSecond = 0;
+                control.lastSampleAt = Date.now();
+                control.lastSampleBytes = control.transferredBytes;
+                const pauseGate = new TransferPauseGate((chunk) => {
+                    control.transferredBytes += chunk.length;
+                    const now = Date.now();
+                    const elapsed = now - control.lastSampleAt;
+
+                    if (elapsed >= 200) {
+                        const currentSpeed =
+                            ((control.transferredBytes -
+                                control.lastSampleBytes) *
+                                1000) /
+                            elapsed;
+                        control.speedBytesPerSecond =
+                            control.speedBytesPerSecond === 0
+                                ? currentSpeed
+                                : control.speedBytesPerSecond * 0.6 +
+                                  currentSpeed * 0.4;
+                        control.lastSampleAt = now;
+                        control.lastSampleBytes = control.transferredBytes;
+                        emitControlUpdate(control);
+                    }
+                });
+                control.pauseGate = pauseGate;
+                emitControlUpdate(control, "running");
+                await pipeline(remoteStream, pauseGate, localStream);
+            }
+
+            await waitForScheduledTransfer(control, permit);
+
+            if (isCanceled(control)) {
+                const cleanupCompleted =
+                    await removeLocalTemporaryFile(temporaryPath);
+                await reportCleanup(reliability, control, cleanupCompleted);
                 return;
             }
-            throw createDestinationConflictError();
-        }
+            if (isInterrupted(control)) {
+                return;
+            }
 
-        const resumeOffset = temporaryExists
-            ? await getLocalFileSize(temporaryPath)
-            : 0;
-        if (resumeOffset > expectedSource.size) {
-            throw new Error("临时文件大于源文件，断点状态无效");
-        }
-
-        control.transferredBytes = resumeOffset;
-        await persistCheckpoint(
-            reliability,
-            createCheckpoint(
-                control,
-                "receive",
-                localPath,
-                temporaryPath,
-                expectedSource,
-            ),
-        );
-
-        if (resumeOffset < expectedSource.size || !temporaryExists) {
-            const remoteStream = sftp.createReadStream(control.file.path, {
-                start: resumeOffset,
-            });
-            const localStream = createWriteStream(temporaryPath, {
-                flags: temporaryExists ? "r+" : "wx",
-                mode: 0o644,
-                ...(temporaryExists ? { start: resumeOffset } : {}),
-            });
-            control.started = true;
-            control.readStream = remoteStream;
-            control.remoteStream = localStream;
-            control.speedBytesPerSecond = 0;
-            control.lastSampleAt = Date.now();
-            control.lastSampleBytes = control.transferredBytes;
-            const pauseGate = new TransferPauseGate((chunk) => {
-                control.transferredBytes += chunk.length;
-                const now = Date.now();
-                const elapsed = now - control.lastSampleAt;
-
-                if (elapsed >= 200) {
-                    const currentSpeed =
-                        ((control.transferredBytes -
-                            control.lastSampleBytes) *
-                            1000) /
-                        elapsed;
-                    control.speedBytesPerSecond =
-                        control.speedBytesPerSecond === 0
-                            ? currentSpeed
-                            : control.speedBytesPerSecond * 0.6 +
-                              currentSpeed * 0.4;
-                    control.lastSampleAt = now;
-                    control.lastSampleBytes = control.transferredBytes;
-                    emitControlUpdate(control);
-                }
-            });
-            control.pauseGate = pauseGate;
-            emitControlUpdate(control, "running");
-            await pipeline(remoteStream, pauseGate, localStream);
-        }
-
-        if (isCanceled(control)) {
-            const cleanupCompleted = await removeLocalTemporaryFile(
-                temporaryPath,
-            );
-            await reportCleanup(reliability, control, cleanupCompleted);
-            return;
-        }
-        if (isInterrupted(control)) {
-            return;
-        }
-
-        assertSourceMatches(
-            expectedSource,
-            getRemoteSourceSnapshot(
-                await getRemoteAttributes(sftp, control.file.path),
-            ),
-        );
-        assertMatchingSize(
-            await getLocalFileSize(temporaryPath),
-            expectedSource.size,
-        );
-        control.transferredBytes = expectedSource.size;
-
-        if (verification === "sha256") {
-            emitControlUpdate(control, "verifying");
-            await verifySha256(
-                hashRemoteFile(sftp, control.file.path),
-                hashLocalFile(temporaryPath),
-            );
             assertSourceMatches(
                 expectedSource,
                 getRemoteSourceSnapshot(
                     await getRemoteAttributes(sftp, control.file.path),
                 ),
             );
-        }
-
-        if (isCanceled(control)) {
-            const cleanupCompleted = await removeLocalTemporaryFile(
-                temporaryPath,
+            assertMatchingSize(
+                await getLocalFileSize(temporaryPath),
+                expectedSource.size,
             );
-            await reportCleanup(reliability, control, cleanupCompleted);
-            return;
-        }
-        if (isInterrupted(control)) {
-            return;
-        }
+            control.transferredBytes = expectedSource.size;
 
-        if (await pathExists(localPath)) {
-            throw createDestinationConflictError();
-        }
-
-        const cleanupCompleted = await commitLocalFileWithoutOverwrite(
-            temporaryPath,
-            localPath,
-        );
-        control.speedBytesPerSecond = 0;
-        await persistCheckpoint(
-            reliability,
-            createCheckpoint(
-                control,
-                "receive",
-                localPath,
-                temporaryPath,
-                expectedSource,
-                true,
-            ),
-        );
-        await reportCleanup(reliability, control, cleanupCompleted);
-        emitControlUpdate(control, "complete");
-    } catch (error) {
-        if (isCanceled(control)) {
-            const cleanupCompleted = await removeLocalTemporaryFile(
-                temporaryPath,
-            );
-            await reportCleanup(reliability, control, cleanupCompleted);
-            return;
-        }
-
-        const wasAlreadyInterrupted = isInterrupted(control);
-        const classified = wasAlreadyInterrupted
-            ? getInterruptionError().classified
-            : classifyTransferError(error, {
-                  direction: "receive",
-                  phase: "transfer",
-              });
-        control.speedBytesPerSecond = 0;
-        if (classified.retryable) {
-            try {
-                control.transferredBytes = (await pathExists(temporaryPath))
-                    ? await getLocalFileSize(temporaryPath)
-                    : 0;
-                await persistCheckpoint(
-                    reliability,
-                    createCheckpoint(
-                        control,
-                        "receive",
-                        localPath,
-                        temporaryPath,
-                        expectedSource,
+            await waitForScheduledTransfer(control, permit);
+            if (verification === "sha256") {
+                emitControlUpdate(control, "verifying");
+                await verifySha256(
+                    hashRemoteFile(sftp, control.file.path),
+                    hashLocalFile(temporaryPath),
+                );
+                assertSourceMatches(
+                    expectedSource,
+                    getRemoteSourceSnapshot(
+                        await getRemoteAttributes(sftp, control.file.path),
                     ),
                 );
-            } catch {
-                // The next attempt reconciles the checkpoint with local stat.
             }
-        } else {
-            const cleanupCompleted = await removeLocalTemporaryFile(
+
+            if (isCanceled(control)) {
+                const cleanupCompleted =
+                    await removeLocalTemporaryFile(temporaryPath);
+                await reportCleanup(reliability, control, cleanupCompleted);
+                return;
+            }
+            if (isInterrupted(control)) {
+                return;
+            }
+
+            await waitForScheduledTransfer(control, permit);
+            if (await pathExists(localPath)) {
+                throw createDestinationConflictError();
+            }
+
+            const cleanupCompleted = await commitLocalFileWithoutOverwrite(
                 temporaryPath,
+                localPath,
+            );
+            control.speedBytesPerSecond = 0;
+            await persistCheckpoint(
+                reliability,
+                createCheckpoint(
+                    control,
+                    "receive",
+                    localPath,
+                    temporaryPath,
+                    expectedSource,
+                    true,
+                ),
             );
             await reportCleanup(reliability, control, cleanupCompleted);
+            emitControlUpdate(control, "complete");
+        } catch (error) {
+            if (error instanceof TransferRescheduleError) {
+                throw error;
+            }
+            if (isCanceled(control)) {
+                const cleanupCompleted =
+                    await removeLocalTemporaryFile(temporaryPath);
+                await reportCleanup(reliability, control, cleanupCompleted);
+                return;
+            }
+
+            const wasAlreadyInterrupted = isInterrupted(control);
+            const classified = wasAlreadyInterrupted
+                ? getInterruptionError().classified
+                : classifyTransferError(error, {
+                      direction: "receive",
+                      phase: "transfer",
+                  });
+            control.speedBytesPerSecond = 0;
+            if (classified.retryable) {
+                try {
+                    control.transferredBytes = (await pathExists(temporaryPath))
+                        ? await getLocalFileSize(temporaryPath)
+                        : 0;
+                    await persistCheckpoint(
+                        reliability,
+                        createCheckpoint(
+                            control,
+                            "receive",
+                            localPath,
+                            temporaryPath,
+                            expectedSource,
+                        ),
+                    );
+                } catch {
+                    // The next attempt reconciles the checkpoint with local stat.
+                }
+            } else {
+                const cleanupCompleted =
+                    await removeLocalTemporaryFile(temporaryPath);
+                await reportCleanup(reliability, control, cleanupCompleted);
+            }
+            if (!wasAlreadyInterrupted) {
+                emitControlUpdate(
+                    control,
+                    classified.retryable ? "interrupted" : "failed",
+                    classified,
+                );
+            }
+            throw error;
+        } finally {
+            control.readStream = undefined;
+            control.pauseGate = undefined;
+            control.remoteStream = undefined;
         }
-        if (!wasAlreadyInterrupted) {
-            emitControlUpdate(
-                control,
-                classified.retryable ? "interrupted" : "failed",
-                classified,
-            );
-        }
-        throw error;
-    } finally {
-        control.readStream = undefined;
-        control.pauseGate = undefined;
-        control.remoteStream = undefined;
-    }
+    });
 }
 
 function controlTransfer(
@@ -1865,10 +2310,14 @@ function controlTransfer(
             };
         }
 
+        const wasWaiting = control.status === "waiting";
         control.pauseGate?.pauseFlow();
         control.readStream?.pause();
         control.speedBytesPerSecond = 0;
         emitControlUpdate(control, "paused");
+        if (wasWaiting) {
+            processTransferScheduler.revoke(control.file.id);
+        }
         return { ok: true };
     }
 
@@ -1887,8 +2336,14 @@ function controlTransfer(
         return { ok: true };
     }
 
+    const wasWaiting = control.status === "waiting";
     control.speedBytesPerSecond = 0;
     emitControlUpdate(control, "canceled");
+    if (wasWaiting) {
+        processTransferScheduler.revoke(control.file.id);
+    } else {
+        processTransferScheduler.cancel(control.file.id);
+    }
     control.resumeWaiting?.();
     const cancelError = new Error("用户取消了传输");
     control.pauseGate?.abortFlow(cancelError);
@@ -1939,10 +2394,16 @@ export function interruptActiveTransfers() {
             return;
         }
 
+        const wasWaiting = control.status === "waiting";
         control.speedBytesPerSecond = 0;
         emitControlUpdate(control, "interrupted", classified);
         interruptedIds.push(transferId);
         batches.add(control.batch);
+        if (wasWaiting) {
+            processTransferScheduler.revoke(control.file.id);
+        } else {
+            processTransferScheduler.cancel(control.file.id);
+        }
         control.resumeWaiting?.();
         control.pauseGate?.abortFlow(error);
         control.readStream?.destroy(error);
@@ -1956,7 +2417,7 @@ export function interruptActiveTransfers() {
 export async function browseRemoteDirectory(
     request: BrowseRemoteDirectoryRequest,
 ): Promise<BrowseRemoteDirectoryResponse> {
-    const batch: TransferBatch = { controls: [] };
+    const batch = createTransferBatch();
     let client: Client | undefined;
 
     try {
@@ -1987,6 +2448,86 @@ export async function browseRemoteDirectory(
     }
 }
 
+export async function prepareRemoteUploadDestination(
+    request: PrepareRemoteDestinationRequest,
+): Promise<PrepareRemoteDestinationResponse> {
+    const batch = createTransferBatch();
+    let client: Client | undefined;
+    let resolvedPath: string | undefined;
+
+    try {
+        const connectConfigs = await createConnectConfigs(request);
+        client = await connectSshWithFallback(connectConfigs, batch);
+        const sftp = await openSftp(client);
+        const remoteHome = await getRemoteHome(sftp);
+        resolvedPath = resolveRemoteDirectory(
+            remoteHome,
+            request.destination,
+        );
+
+        try {
+            const attributes = await getRemoteAttributes(sftp, resolvedPath);
+            if (!attributes.isDirectory()) {
+                return {
+                    ok: false,
+                    state: "not-directory",
+                    resolvedPath,
+                    errorCode: "INVALID_PATH",
+                    message: "远端目标路径已存在，但不是目录",
+                };
+            }
+            return { ok: true, state: "exists", resolvedPath };
+        } catch (error) {
+            if (!isMissingRemotePath(error)) {
+                throw error;
+            }
+        }
+
+        if (!request.createIfMissing) {
+            return { ok: true, state: "missing", resolvedPath };
+        }
+
+        await ensureRemoteDirectory(sftp, resolvedPath);
+        const createdAttributes = await getRemoteAttributes(
+            sftp,
+            resolvedPath,
+        );
+        if (!createdAttributes.isDirectory()) {
+            return {
+                ok: false,
+                state: "not-directory",
+                resolvedPath,
+                errorCode: "INVALID_PATH",
+                message: "远端目标路径已存在，但不是目录",
+            };
+        }
+        return { ok: true, state: "created", resolvedPath };
+    } catch (error) {
+        if (isRemoteNotDirectoryError(error)) {
+            return {
+                ok: false,
+                state: "not-directory",
+                ...(resolvedPath ? { resolvedPath } : {}),
+                errorCode: "INVALID_PATH",
+                message: "远端目标路径已存在，但不是目录",
+            };
+        }
+        const classified = classifyTransferError(error, {
+            direction: "send",
+            phase: "prepare",
+            location: "remote",
+            resource: "destination",
+        });
+        return {
+            ok: false,
+            errorCode: classified.code,
+            message: classified.message,
+        };
+    } finally {
+        client?.end();
+    }
+}
+
 export async function prepareRemoteDownload(
     request: PrepareRemoteDownloadRequest,
 ): Promise<PrepareRemoteDownloadResponse> {
@@ -2001,7 +2542,7 @@ export async function prepareRemoteDownload(
         };
     }
 
-    const batch: TransferBatch = { controls: [] };
+    const batch = createTransferBatch();
     let client: Client | undefined;
 
     try {
@@ -2132,7 +2673,7 @@ export async function downloadFilesWithSftp(
         };
     }
 
-    const batch: TransferBatch = { controls: [] };
+    const batch = createTransferBatch();
     const checkpointsById = new Map(
         reliability?.checkpoints?.map((checkpoint) => [
             checkpoint.taskId,
@@ -2151,6 +2692,7 @@ export async function downloadFilesWithSftp(
         started: false,
     }));
     batch.controls = controls;
+    reserveInitialCheckpointPaths(batch, controls, reliability, "receive");
     controls.forEach((control) => {
         transferControls.set(control.file.id, control);
         emitControlUpdate(control, "waiting");
@@ -2158,8 +2700,8 @@ export async function downloadFilesWithSftp(
 
     let client: Client | undefined;
     let sftp: SFTPWrapper | undefined;
-    const failedFiles: string[] = [];
-    const interruptedFiles: string[] = [];
+    const failedTaskIds = new Set<string>();
+    const interruptedTaskIds = new Set<string>();
     let operationError: string | undefined;
     let operationPhase: TransferErrorContext["phase"] = "prepare";
 
@@ -2176,53 +2718,69 @@ export async function downloadFilesWithSftp(
             const connectConfigs = await createConnectConfigs(request);
             client = await connectSshWithFallback(connectConfigs, batch);
             sftp = await openSftp(client);
+            const transferSftp = sftp;
             operationPhase = "transfer";
 
-            for (const control of controls) {
-                if (isInterrupted(control)) {
-                    continue;
-                }
-
-                try {
-                    await downloadOneFile(
-                        sftp,
-                        request.localDirectory,
-                        control,
-                        directoryLayout,
-                        request.verification ?? "size",
-                        reliability,
-                    );
-                } catch (error) {
-                    const displayName =
-                        control.file.relativePath ?? control.file.name;
-                    console.log("[download failed]", displayName, error);
-                    const classified = classifyTransferError(error, {
-                        direction: "receive",
-                        phase: "transfer",
-                    });
-                    if (!classified.retryable) {
-                        await cleanupUnreportedDownloadControl(
-                            request.localDirectory,
-                            control,
-                            reliability,
-                        );
-                    }
-                    (control.status === "interrupted"
-                        ? interruptedFiles
-                        : failedFiles
-                    ).push(displayName);
-                    if (
-                        control.status !== "failed" &&
-                        control.status !== "interrupted" &&
-                        control.status !== "canceled"
-                    ) {
-                        classifyAndEmitTransferError(control, error, {
-                            direction: "receive",
-                            phase: "transfer",
-                        });
-                    }
-                }
-            }
+            await runTransferWorkers(
+                controls,
+                async (control) => {
+                        if (isInterrupted(control)) {
+                            return;
+                        }
+                        try {
+                            await downloadOneFile(
+                                transferSftp,
+                                request.localDirectory,
+                                control,
+                                directoryLayout,
+                                request.verification ?? "size",
+                                reliability,
+                            );
+                        } catch (error) {
+                            const displayName =
+                                control.file.relativePath ?? control.file.name;
+                            console.log(
+                                "[download failed]",
+                                displayName,
+                                error,
+                            );
+                            const classified = classifyTransferError(error, {
+                                direction: "receive",
+                                phase: "transfer",
+                            });
+                            if (!classified.retryable) {
+                                if (skipsTransferCleanup(error)) {
+                                    await reportCleanup(
+                                        reliability,
+                                        control,
+                                        false,
+                                    );
+                                } else {
+                                    await cleanupUnreportedDownloadControl(
+                                        request.localDirectory,
+                                        control,
+                                        reliability,
+                                    );
+                                }
+                            }
+                            if (
+                                control.status !== "failed" &&
+                                control.status !== "interrupted" &&
+                                control.status !== "canceled"
+                            ) {
+                                classifyAndEmitTransferError(control, error, {
+                                    direction: "receive",
+                                    phase: "transfer",
+                                });
+                            }
+                            if (control.status === "interrupted") {
+                                interruptedTaskIds.add(control.file.id);
+                            } else if (control.status === "failed") {
+                                failedTaskIds.add(control.file.id);
+                            }
+                        }
+                },
+            );
         }
     } catch (error) {
         const classified = classifyTransferError(error, {
@@ -2245,9 +2803,10 @@ export async function downloadFilesWithSftp(
                         reliability,
                     );
                 }
-                (classified.retryable ? interruptedFiles : failedFiles).push(
-                    control.file.relativePath ?? control.file.name,
-                );
+                (classified.retryable
+                    ? interruptedTaskIds
+                    : failedTaskIds
+                ).add(control.file.id);
                 emitControlUpdate(
                     control,
                     classified.retryable ? "interrupted" : "failed",
@@ -2269,7 +2828,20 @@ export async function downloadFilesWithSftp(
         controls.forEach((control) => transferControls.delete(control.file.id));
     }
 
-    appendInterruptedControls(controls, interruptedFiles);
+    const failedFiles = controls
+        .filter(
+            (control) =>
+                failedTaskIds.has(control.file.id) ||
+                control.status === "failed",
+        )
+        .map((control) => control.file.relativePath ?? control.file.name);
+    const interruptedFiles = controls
+        .filter(
+            (control) =>
+                interruptedTaskIds.has(control.file.id) ||
+                control.status === "interrupted",
+        )
+        .map((control) => control.file.relativePath ?? control.file.name);
 
     return {
         ok:
@@ -2309,7 +2881,7 @@ export async function sendFilesWithSftp(
         };
     }
 
-    const batch: TransferBatch = { controls: [] };
+    const batch = createTransferBatch();
     const checkpointsById = new Map(
         reliability?.checkpoints?.map((checkpoint) => [
             checkpoint.taskId,
@@ -2328,6 +2900,7 @@ export async function sendFilesWithSftp(
         started: false,
     }));
     batch.controls = controls;
+    reserveInitialCheckpointPaths(batch, controls, reliability, "send");
     controls.forEach((control) => {
         transferControls.set(control.file.id, control);
         emitControlUpdate(control, "waiting");
@@ -2336,8 +2909,8 @@ export async function sendFilesWithSftp(
     let client: Client | undefined;
     let sftp: SFTPWrapper | undefined;
     let remoteDirectory: string | undefined;
-    const failedFiles: string[] = [];
-    const interruptedFiles: string[] = [];
+    const failedTaskIds = new Set<string>();
+    const interruptedTaskIds = new Set<string>();
     let operationPhase: TransferErrorContext["phase"] = "connect";
 
     try {
@@ -2345,61 +2918,77 @@ export async function sendFilesWithSftp(
             const connectConfigs = await createConnectConfigs(request);
             client = await connectSshWithFallback(connectConfigs, batch);
             sftp = await openSftp(client);
+            const transferSftp = sftp;
             operationPhase = "transfer";
             const remoteHome = await getRemoteHome(sftp);
             remoteDirectory = resolveRemoteDirectory(
                 remoteHome,
                 request.dest,
             );
-            await ensureRemoteDirectory(sftp, remoteDirectory);
-            const ensuredRemoteDirectories = new Set([remoteDirectory]);
+            const transferRemoteDirectory = remoteDirectory;
+            await ensureRemoteDirectory(sftp, transferRemoteDirectory);
+            batch.ensuredRemoteDirectories.add(transferRemoteDirectory);
 
-            for (const control of controls) {
-                if (isInterrupted(control)) {
-                    continue;
-                }
-
-                try {
-                    await sendOneFile(
-                        sftp,
-                        remoteDirectory,
-                        control,
-                        ensuredRemoteDirectories,
-                        request.verification ?? "size",
-                        reliability,
-                    );
-                } catch (error) {
-                    const displayName =
-                        control.file.relativePath ?? control.file.name;
-                    console.log("[transfer failed]", displayName, error);
-                    const classified = classifyTransferError(error, {
-                        direction: "send",
-                        phase: "transfer",
-                    });
-                    if (!classified.retryable) {
-                        await cleanupUnreportedSendControl(
-                            sftp,
-                            remoteDirectory,
-                            control,
-                            reliability,
-                        );
-                    }
-                    (isInterrupted(control)
-                        ? interruptedFiles
-                        : failedFiles
-                    ).push(displayName);
-                    if (
-                        control.status !== "failed" &&
-                        !isInterrupted(control) &&
-                        !isCanceled(control)
-                    ) {
-                        classifyAndEmitTransferError(control, error, {
-                            direction: "send",
-                            phase: "transfer",
-                        });
-                    }
-                }
-            }
+            await runTransferWorkers(
+                controls,
+                async (control) => {
+                        if (isInterrupted(control)) {
+                            return;
+                        }
+                        try {
+                            await sendOneFile(
+                                transferSftp,
+                                transferRemoteDirectory,
+                                control,
+                                request.verification ?? "size",
+                                reliability,
+                            );
+                        } catch (error) {
+                            const displayName =
+                                control.file.relativePath ?? control.file.name;
+                            console.log(
+                                "[transfer failed]",
+                                displayName,
+                                error,
+                            );
+                            const classified = classifyTransferError(error, {
+                                direction: "send",
+                                phase: "transfer",
+                            });
+                            if (!classified.retryable) {
+                                if (skipsTransferCleanup(error)) {
+                                    await reportCleanup(
+                                        reliability,
+                                        control,
+                                        false,
+                                    );
+                                } else {
+                                    await cleanupUnreportedSendControl(
+                                        sftp,
+                                        remoteDirectory,
+                                        control,
+                                        reliability,
+                                    );
+                                }
+                            }
+                            if (
+                                control.status !== "failed" &&
+                                !isInterrupted(control) &&
+                                !isCanceled(control)
+                            ) {
+                                classifyAndEmitTransferError(control, error, {
+                                    direction: "send",
+                                    phase: "transfer",
+                                });
+                            }
+                            if (control.status === "interrupted") {
+                                interruptedTaskIds.add(control.file.id);
+                            } else if (control.status === "failed") {
+                                failedTaskIds.add(control.file.id);
+                            }
+                        }
+                },
+            );
         }
     } catch (error) {
         const classified = classifyTransferError(error, {
@@ -2422,9 +3011,10 @@ export async function sendFilesWithSftp(
                         reliability,
                     );
                 }
-                (classified.retryable ? interruptedFiles : failedFiles).push(
-                    control.file.relativePath ?? control.file.name,
-                );
+                (classified.retryable
+                    ? interruptedTaskIds
+                    : failedTaskIds
+                ).add(control.file.id);
                 emitControlUpdate(
                     control,
                     classified.retryable ? "interrupted" : "failed",
@@ -2447,7 +3037,20 @@ export async function sendFilesWithSftp(
         controls.forEach((control) => transferControls.delete(control.file.id));
     }
 
-    appendInterruptedControls(controls, interruptedFiles);
+    const failedFiles = controls
+        .filter(
+            (control) =>
+                failedTaskIds.has(control.file.id) ||
+                control.status === "failed",
+        )
+        .map((control) => control.file.relativePath ?? control.file.name);
+    const interruptedFiles = controls
+        .filter(
+            (control) =>
+                interruptedTaskIds.has(control.file.id) ||
+                control.status === "interrupted",
+        )
+        .map((control) => control.file.relativePath ?? control.file.name);
 
     return {
         ok: failedFiles.length === 0 && interruptedFiles.length === 0,

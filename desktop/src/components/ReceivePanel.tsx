@@ -20,6 +20,7 @@ type ReceivePanelProps = {
     devices: Device[];
     isCheckingTargets: boolean;
     onRefreshTargets: () => void;
+    onEnsureIdentity: (device: Device) => Promise<boolean>;
     onDownload: (request: DownloadFilesRequest) => Promise<boolean>;
 };
 
@@ -55,6 +56,7 @@ export function ReceivePanel({
     devices,
     isCheckingTargets,
     onRefreshTargets,
+    onEnsureIdentity,
     onDownload,
 }: ReceivePanelProps) {
     const [selectedDeviceId, setSelectedDeviceId] = useState<string>();
@@ -67,6 +69,7 @@ export function ReceivePanel({
     const [localDirectory, setLocalDirectory] = useState("");
     const [isBrowsing, setIsBrowsing] = useState(false);
     const [isStartingDownload, setIsStartingDownload] = useState(false);
+    const [resolvedIdentityFile, setResolvedIdentityFile] = useState<string>();
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [downloadMessage, setDownloadMessage] = useState<{
         text: string;
@@ -93,10 +96,16 @@ export function ReceivePanel({
             setEntries([]);
             setSelectedPaths(new Set());
             setDownloadMessage(null);
+            setResolvedIdentityFile(undefined);
         }
     }, [devices, selectedDeviceId]);
 
-    async function browse(device: Device, remotePath?: string) {
+    async function browse(
+        device: Device,
+        remotePath?: string,
+        identityFile = resolvedIdentityFile ?? device.identityFile,
+        allowIdentityRetry = true,
+    ) {
         setIsBrowsing(true);
         setErrorMessage(null);
         setDownloadMessage(null);
@@ -106,11 +115,32 @@ export function ReceivePanel({
                 host: device.host,
                 port: device.port,
                 username: device.username,
-                identityFile: device.identityFile,
+                identityFile,
                 hostKeyFingerprint: device.hostKeyFingerprint,
                 path: remotePath ?? device.dest ?? "~",
             });
+            if (response?.identityFile) {
+                setResolvedIdentityFile(response.identityFile);
+            }
             if (!response?.ok || !response.currentPath) {
+                if (
+                    allowIdentityRetry &&
+                    response?.errorCode ===
+                        "PRIVATE_KEY_PASSPHRASE_REQUIRED" &&
+                    response.identityFile &&
+                    (await onEnsureIdentity({
+                        ...device,
+                        identityFile: response.identityFile,
+                    }))
+                ) {
+                    await browse(
+                        device,
+                        remotePath,
+                        response.identityFile,
+                        false,
+                    );
+                    return;
+                }
                 setEntries([]);
                 setErrorMessage(response?.message ?? "无法读取远端目录");
                 return;
@@ -133,7 +163,11 @@ export function ReceivePanel({
         if (device.state !== "在线") {
             return;
         }
+        if (!(await onEnsureIdentity(device))) {
+            return;
+        }
         setSelectedDeviceId(device.id);
+        setResolvedIdentityFile(device.identityFile);
         setCurrentPath(undefined);
         setEntries([]);
         setSelectedPaths(new Set());
@@ -202,15 +236,47 @@ export function ReceivePanel({
             tone: "info",
         });
         try {
-            const prepared = await window.transmit?.prepareRemoteDownload({
+            let identityFile =
+                resolvedIdentityFile ?? selectedDevice.identityFile;
+            if (
+                !(await onEnsureIdentity({
+                    ...selectedDevice,
+                    identityFile,
+                }))
+            ) {
+                setDownloadMessage(null);
+                return;
+            }
+            const createPrepareRequest = (nextIdentityFile?: string) => ({
                 targetId: selectedDevice.id,
                 host: selectedDevice.host,
                 port: selectedDevice.port,
                 username: selectedDevice.username,
-                identityFile: selectedDevice.identityFile,
+                identityFile: nextIdentityFile,
                 hostKeyFingerprint: selectedDevice.hostKeyFingerprint,
                 paths: selectedEntries.map((entry) => entry.path),
             });
+            let prepared = await window.transmit?.prepareRemoteDownload(
+                createPrepareRequest(identityFile),
+            );
+            if (
+                prepared?.errorCode ===
+                    "PRIVATE_KEY_PASSPHRASE_REQUIRED" &&
+                prepared.identityFile &&
+                (await onEnsureIdentity({
+                    ...selectedDevice,
+                    identityFile: prepared.identityFile,
+                }))
+            ) {
+                identityFile = prepared.identityFile;
+                prepared = await window.transmit?.prepareRemoteDownload(
+                    createPrepareRequest(identityFile),
+                );
+            }
+            if (prepared?.identityFile) {
+                identityFile = prepared.identityFile;
+                setResolvedIdentityFile(prepared.identityFile);
+            }
             if (!prepared?.ok) {
                 setDownloadMessage({
                     text: prepared?.message ?? "无法整理远端项目",
@@ -225,7 +291,7 @@ export function ReceivePanel({
                 host: selectedDevice.host,
                 port: selectedDevice.port,
                 username: selectedDevice.username,
-                identityFile: selectedDevice.identityFile,
+                identityFile,
                 hostKeyFingerprint: selectedDevice.hostKeyFingerprint,
                 localDirectory,
                 files: prepared.files,

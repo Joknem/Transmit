@@ -1,7 +1,7 @@
 {
   "name": "transmit-desktop",
   "productName": "Transmit",
-  "version": "0.2.0",
+  "version": "0.3.5",
   "description": "A personal cross-platform SSH file transfer app.",
   "author": "joknem",
   "private": true,

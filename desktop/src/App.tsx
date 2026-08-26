@@ -10,17 +10,20 @@ import { DeviceCard } from "./components/DeviceCard";
 import {
     AppNotice,
     ConfirmDialog,
+    PassphraseDialog,
     type AppNoticeModel,
     type ConfirmDialogModel,
 } from "./components/AppFeedback";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ReceivePanel } from "./components/ReceivePanel";
+import { SendDashboardAside } from "./components/SendDashboardAside";
 import { Sidebar, type AppSection } from "./components/Sidebar";
 import { SshImportPanel } from "./components/SshImportPanel";
 import type { TransferItemData } from "./components/TransferItem";
 import { TransferQueuePanel } from "./components/TransferQueuePanel";
 import { FilePickerArea, formatSize } from "./components/FilePicker";
 import { WindowControls } from "./components/WindowControls";
+import { isClipboardPasteShortcut } from "./clipboard-paste";
 import {
     TargetConfigPanel,
     type TargetConfigMode,
@@ -29,6 +32,7 @@ import type { Device, PickedFile } from "./types";
 import type {
     CreateTargetRequest,
     DownloadFilesRequest,
+    FilePickerLocation,
     ListRecoverableTransfersResponse,
     RecoverableTransferItem,
     SendFilesRequest,
@@ -45,6 +49,29 @@ type TransferQueueState = {
 type TargetPanelState =
     | { mode: "create" }
     | { mode: Exclude<TargetConfigMode, "create">; device: Device };
+
+type IdentityUnlockModel = {
+    identityFile: string;
+    targetName: string;
+};
+
+function getIdentityDisplayName(identityFile: string) {
+    const segments = identityFile.split(/[\\/]/);
+    return segments[segments.length - 1] || identityFile;
+}
+
+function isEditablePasteTarget(target: EventTarget | null) {
+    if (!(target instanceof Element)) {
+        return false;
+    }
+
+    return Boolean(
+        target.closest(
+            'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
+        ) ||
+            (target instanceof HTMLElement && target.isContentEditable),
+    );
+}
 
 function removeTransferFromQueue(
     queue: TransferQueueState,
@@ -120,6 +147,7 @@ function createHydratedTransfer(
         targetName: item.targetName,
         targetHost: item.targetHost,
         targetDest: item.destination,
+        identityFile: item.identityFile,
         errorMessage: item.errorMessage,
         retryable: item.retryable,
         direction: item.direction,
@@ -230,7 +258,7 @@ function App() {
     const [isLoadingHistory, setIsLoadingHistory] = useState(false);
     const [historyError, setHistoryError] = useState<string | null>(null);
     const [showAddTargetMenu, setShowAddTargetMenu] = useState(false);
-    const [showQueue, setShowQueue] = useState(false);
+    const [showQueue, setShowQueue] = useState(true);
     const [verificationMode, setVerificationMode] =
         useState<TransferVerification>(() =>
             window.localStorage.getItem("transmit:verification") === "sha256"
@@ -279,9 +307,19 @@ function App() {
     const [confirmDialog, setConfirmDialog] =
         useState<ConfirmDialogModel | null>(null);
     const [notice, setNotice] = useState<AppNoticeModel | null>(null);
+    const [identityUnlock, setIdentityUnlock] =
+        useState<IdentityUnlockModel | null>(null);
     const confirmResolverRef = useRef<
         ((confirmed: boolean) => void) | null
     >(null);
+    const identityUnlockResolverRef = useRef<
+        ((unlocked: boolean) => void) | null
+    >(null);
+    const identityEnsurePromisesRef = useRef(
+        new Map<string, Promise<boolean>>(),
+    );
+    const pendingSendTargetsRef = useRef(new Set<string>());
+    const isCapturingClipboardImageRef = useRef(false);
     const noticeTimerRef = useRef<number | null>(null);
     const addTargetMenuRef = useRef<HTMLDivElement>(null);
     const queuedTransfers = transferQueue.items;
@@ -359,6 +397,144 @@ function App() {
         }, 4600);
     }
 
+    function requestIdentityUnlock(model: IdentityUnlockModel) {
+        identityUnlockResolverRef.current?.(false);
+        setIdentityUnlock(model);
+        return new Promise<boolean>((resolve) => {
+            identityUnlockResolverRef.current = resolve;
+        });
+    }
+
+    function resolveIdentityUnlock(unlocked: boolean) {
+        const resolve = identityUnlockResolverRef.current;
+        identityUnlockResolverRef.current = null;
+        setIdentityUnlock(null);
+        resolve?.(unlocked);
+    }
+
+    async function unlockIdentityForSession(passphrase: string) {
+        const request = identityUnlock;
+        const transmit = window.transmit;
+        if (!request || !transmit) {
+            return "私钥解锁服务不可用";
+        }
+
+        try {
+            const response = await transmit.unlockSshIdentity({
+                identityFile: request.identityFile,
+                passphrase,
+            });
+            if (!response.ok || response.status !== "ready") {
+                return response.message ?? "私钥口令不正确";
+            }
+            resolveIdentityUnlock(true);
+            return null;
+        } catch (error) {
+            console.log("解锁 SSH 私钥失败", error);
+            return "无法解锁私钥，请重试";
+        }
+    }
+
+    async function ensureDeviceIdentity(
+        target: Pick<Device, "name" | "identityFile">,
+    ) {
+        const identityFile = target.identityFile?.trim();
+        const identityKey = identityFile ?? "__default-identity__";
+
+        const pendingEnsure = identityEnsurePromisesRef.current.get(
+            identityKey,
+        );
+        if (pendingEnsure) {
+            return pendingEnsure;
+        }
+
+        const ensurePromise = (async () => {
+            const transmit = window.transmit;
+            if (!transmit) {
+                showNotice("私钥状态服务不可用", "error");
+                return false;
+            }
+
+            try {
+                const response = await transmit.getSshIdentityStatus(
+                    identityFile ? { identityFile } : {},
+                );
+                if (response.ok && response.status === "ready") {
+                    return true;
+                }
+                if (response.status === "passphrase-required") {
+                    const unlockIdentityFile =
+                        response.identityFile ?? identityFile;
+                    if (!unlockIdentityFile) {
+                        showNotice("无法确定需要解锁的 SSH 私钥", "error");
+                        return false;
+                    }
+                    return requestIdentityUnlock({
+                        identityFile: unlockIdentityFile,
+                        targetName: target.name,
+                    });
+                }
+                showNotice(
+                    response.message ?? "无法读取设备使用的 SSH 私钥",
+                    "error",
+                );
+                return false;
+            } catch (error) {
+                console.log("检查 SSH 私钥失败", error);
+                showNotice("无法检查设备使用的 SSH 私钥", "error");
+                return false;
+            }
+        })().finally(() => {
+            identityEnsurePromisesRef.current.delete(identityKey);
+        });
+
+        identityEnsurePromisesRef.current.set(identityKey, ensurePromise);
+        return ensurePromise;
+    }
+
+    async function filterIdentityReadyTransfers(transferIds: string[]) {
+        const groupedIds = new Map<
+            string,
+            { ids: string[]; target: Pick<Device, "name" | "identityFile"> }
+        >();
+
+        for (const transferId of transferIds) {
+            const transfer = transferSnapshotsRef.current.get(transferId);
+            if (!transfer) {
+                continue;
+            }
+            const currentDevice = devices.find(
+                (device) => device.id === transfer.targetId,
+            );
+            const identityFile =
+                transfer.identityFile ?? currentDevice?.identityFile;
+            const key = identityFile ?? "__default-identity__";
+            const group = groupedIds.get(key);
+            if (group) {
+                group.ids.push(transferId);
+                continue;
+            }
+            groupedIds.set(key, {
+                ids: [transferId],
+                target: {
+                    name:
+                        transfer.targetName ||
+                        currentDevice?.name ||
+                        "远程设备",
+                    identityFile,
+                },
+            });
+        }
+
+        const readyIds: string[] = [];
+        for (const group of groupedIds.values()) {
+            if (await ensureDeviceIdentity(group.target)) {
+                readyIds.push(...group.ids);
+            }
+        }
+        return readyIds;
+    }
+
     useEffect(() => {
         void refreshTargets();
     }, []);
@@ -368,7 +544,7 @@ function App() {
     }, [verificationMode]);
 
     useEffect(() => {
-        if (activeSection === "history") {
+        if (activeSection === "send" || activeSection === "history") {
             void refreshHistory();
         }
     }, [activeSection]);
@@ -415,6 +591,7 @@ function App() {
                 window.clearTimeout(noticeTimerRef.current);
             }
             confirmResolverRef.current?.(false);
+            identityUnlockResolverRef.current?.(false);
         },
         [],
     );
@@ -640,6 +817,33 @@ function App() {
         }));
     }
 
+    function setTransfersIdentityFile(
+        transferIds: Iterable<string>,
+        identityFile: string | undefined,
+    ) {
+        if (!identityFile) {
+            return;
+        }
+        const ids = new Set(transferIds);
+        ids.forEach((transferId) => {
+            const transfer = transferSnapshotsRef.current.get(transferId);
+            if (transfer) {
+                transferSnapshotsRef.current.set(transferId, {
+                    ...transfer,
+                    identityFile,
+                });
+            }
+        });
+        setTransferQueue((currentQueue) => ({
+            ...currentQueue,
+            items: currentQueue.items.map((transfer) =>
+                ids.has(transfer.id)
+                    ? { ...transfer, identityFile }
+                    : transfer,
+            ),
+        }));
+    }
+
     function removeTransfersLocally(transferIds: Iterable<string>) {
         const ids = new Set(transferIds);
         if (ids.size === 0) {
@@ -715,15 +919,119 @@ function App() {
             return;
         }
 
-        setPickedFiles((currentFiles) => [
-            ...currentFiles,
-            ...files,
-        ]);
+        setPickedFiles((currentFiles) => {
+            const knownIds = new Set(currentFiles.map((file) => file.id));
+            const newFiles = files.filter((file) => {
+                if (knownIds.has(file.id)) {
+                    return false;
+                }
+                knownIds.add(file.id);
+                return true;
+            });
+
+            return newFiles.length > 0
+                ? [...currentFiles, ...newFiles]
+                : currentFiles;
+        });
     }
 
-    async function handleOpenFilePicker() {
-        const files = await window.transmit?.pickFiles();
-        appendPickedFiles(files ?? []);
+    useEffect(() => {
+        if (activeSection !== "send") {
+            return;
+        }
+
+        const pasteIsBlocked = (target: EventTarget | null) =>
+            isEditablePasteTarget(target) ||
+            Boolean(
+                document.querySelector(
+                    '[aria-modal="true"], .add-target-menu',
+                ),
+            );
+
+        const captureClipboardImage = () => {
+            if (isCapturingClipboardImageRef.current) {
+                return;
+            }
+
+            const transmit = window.transmit;
+            if (
+                !transmit ||
+                typeof transmit.captureClipboardImage !== "function"
+            ) {
+                showNotice("剪贴板图片服务不可用，请重启应用", "error");
+                return;
+            }
+
+            isCapturingClipboardImageRef.current = true;
+            showNotice("正在读取剪贴板图片…");
+            void (async () => {
+                try {
+                    const response = await transmit.captureClipboardImage();
+                    if (!response.ok) {
+                        showNotice(
+                            response.message || "无法读取剪贴板图片",
+                            "error",
+                        );
+                        return;
+                    }
+
+                    appendPickedFiles([response.file]);
+                    showNotice(`已添加 ${response.file.name}`);
+                } catch (error) {
+                    console.log("读取剪贴板图片失败", error);
+                    showNotice("无法读取剪贴板图片", "error");
+                } finally {
+                    isCapturingClipboardImageRef.current = false;
+                }
+            })();
+        };
+
+        const handlePaste = (event: ClipboardEvent) => {
+            if (
+                event.defaultPrevented ||
+                pasteIsBlocked(event.target)
+            ) {
+                return;
+            }
+
+            event.preventDefault();
+            captureClipboardImage();
+        };
+
+        const handlePasteShortcut = (event: KeyboardEvent) => {
+            if (
+                event.defaultPrevented ||
+                !isClipboardPasteShortcut(event) ||
+                pasteIsBlocked(event.target)
+            ) {
+                return;
+            }
+
+            // Chromium may omit image MIME data from Windows screenshot paste
+            // events. Handle the shortcut before the DOM clipboard filter and
+            // let Electron read the native clipboard directly.
+            event.preventDefault();
+            captureClipboardImage();
+        };
+
+        window.addEventListener("keydown", handlePasteShortcut, true);
+        window.addEventListener("paste", handlePaste, true);
+        return () => {
+            window.removeEventListener("keydown", handlePasteShortcut, true);
+            window.removeEventListener("paste", handlePaste, true);
+        };
+    }, [activeSection]);
+
+    async function handleOpenFilePicker(location?: FilePickerLocation) {
+        try {
+            const files = await window.transmit?.pickFiles(
+                location ? { location } : undefined,
+            );
+            appendPickedFiles(files ?? []);
+        } catch (error) {
+            console.log("打开文件选择器失败", error);
+            showNotice("无法打开文件选择器", "error");
+        }
     }
 
     async function handleDropFiles(files: File[]) {
@@ -869,7 +1177,7 @@ function App() {
                 transferSnapshotsRef.current.get(transferId)?.status ===
                 "interrupted",
         );
-        const interruptedIds = allInterruptedIds.filter(
+        const interruptedCandidates = allInterruptedIds.filter(
             (transferId) =>
                 transferSnapshotsRef.current.get(transferId)?.retryable !==
                     false &&
@@ -900,9 +1208,13 @@ function App() {
                     .catch((error) => {
                         console.log("继续传输失败", error);
                         return "继续传输失败";
-                    }),
+                }),
             );
         }
+
+        const interruptedIds = await filterIdentityReadyTransfers(
+            interruptedCandidates,
+        );
 
         if (interruptedIds.length > 0) {
             const recoveryAttempt = Symbol("transfer-recovery");
@@ -916,8 +1228,35 @@ function App() {
             operations.push(
                 transmit
                     .recoverTransfers({ ids: interruptedIds })
-                    .then((response) => {
-                        if (response.ok) {
+                    .then(async (response) => {
+                        let recoveryResponse = response;
+                        if (
+                            !recoveryResponse.ok &&
+                            recoveryResponse.errorCode ===
+                                "PRIVATE_KEY_PASSPHRASE_REQUIRED" &&
+                            recoveryResponse.identityFile
+                        ) {
+                            setTransfersIdentityFile(
+                                interruptedIds,
+                                recoveryResponse.identityFile,
+                            );
+                            const targetName =
+                                transferSnapshotsRef.current.get(
+                                    interruptedIds[0],
+                                )?.targetName ?? "远程设备";
+                            const unlocked = await requestIdentityUnlock({
+                                identityFile: recoveryResponse.identityFile,
+                                targetName,
+                            });
+                            if (!unlocked) {
+                                return null;
+                            }
+                            recoveryResponse =
+                                await transmit.recoverTransfers({
+                                    ids: interruptedIds,
+                                });
+                        }
+                        if (recoveryResponse.ok) {
                             return null;
                         }
                         const stalledIds = interruptedIds.filter(
@@ -934,7 +1273,9 @@ function App() {
                             ),
                         );
                         setTransfersRecovering(stalledIds, false);
-                        return response.message ?? "恢复传输失败";
+                        return (
+                            recoveryResponse.message ?? "恢复传输失败"
+                        );
                     })
                     .catch((error) => {
                         console.log("恢复传输失败", error);
@@ -1094,11 +1435,24 @@ function App() {
     }
 
     // 拖拽到设备卡片后，发送事件
-    function handleSendToDevice(device: Device) {
+    async function handleSendToDevice(device: Device) {
+        if (
+            pickedFiles.length === 0 ||
+            pendingSendTargetsRef.current.has(device.id)
+        ) {
+            return;
+        }
+        pendingSendTargetsRef.current.add(device.id);
+        const filesToSend = pickedFiles;
         setIsDraggingFiles(false);
         setDragOverDeviceId(null);
         setTransferQueueError(null);
-        const nextTransfers: TransferItemData[] = pickedFiles.map(
+        if (!(await ensureDeviceIdentity(device))) {
+            pendingSendTargetsRef.current.delete(device.id);
+            return;
+        }
+
+        const nextTransfers: TransferItemData[] = filesToSend.map(
             (file) => ({
                 id: file.id,
                 fileName: file.relativePath ?? file.name,
@@ -1115,6 +1469,7 @@ function App() {
                 targetName: device.name,
                 targetHost: device.host,
                 targetDest: device.dest,
+                identityFile: device.identityFile,
                 direction: "send",
                 folderGroupId: file.folderGroupId,
                 folderName: file.folderName,
@@ -1139,7 +1494,7 @@ function App() {
             hostKeyFingerprint: device.hostKeyFingerprint,
             dest: device.dest,
             verification: verificationMode,
-            files: pickedFiles.map((file) => ({
+            files: filesToSend.map((file) => ({
                 id: file.id,
                 name: file.name,
                 size: file.size,
@@ -1154,7 +1509,28 @@ function App() {
         void window.transmit
             ?.sendFiles(sendFilesRequest)
             .then((response) => {
+                setTransfersIdentityFile(
+                    response.taskIds,
+                    response.identityFile,
+                );
                 if (!response.ok) {
+                    if (response.taskIds.length === 0) {
+                        const rejectedIds = nextTransfers.map(
+                            (transfer) => transfer.id,
+                        );
+                        removeTransfersLocally(rejectedIds);
+                        setPickedFiles((currentFiles) => {
+                            const currentIds = new Set(
+                                currentFiles.map((file) => file.id),
+                            );
+                            return [
+                                ...filesToSend.filter(
+                                    (file) => !currentIds.has(file.id),
+                                ),
+                                ...currentFiles,
+                            ];
+                        });
+                    }
                     setShowQueue(true);
                     setTransferQueueError(
                         response.message ?? "部分文件传输失败",
@@ -1166,7 +1542,11 @@ function App() {
                 setShowQueue(true);
                 setTransferQueueError("无法启动传输任务");
             });
-        setPickedFiles([]);
+        const sentFileIds = new Set(filesToSend.map((file) => file.id));
+        setPickedFiles((currentFiles) =>
+            currentFiles.filter((file) => !sentFileIds.has(file.id)),
+        );
+        pendingSendTargetsRef.current.delete(device.id);
     }
 
     async function handleDownloadFiles(request: DownloadFilesRequest) {
@@ -1195,6 +1575,7 @@ function App() {
             targetName: verifiedRequest.targetName,
             targetHost: verifiedRequest.host,
             targetDest: verifiedRequest.localDirectory,
+            identityFile: verifiedRequest.identityFile,
             direction: "receive",
             folderGroupId: file.folderGroupId,
             folderName: file.folderName,
@@ -1212,7 +1593,16 @@ function App() {
         void window.transmit
             .downloadFiles(verifiedRequest)
             .then((response) => {
+                setTransfersIdentityFile(
+                    response.taskIds,
+                    response.identityFile,
+                );
                 if (!response.ok) {
+                    if (response.taskIds.length === 0) {
+                        removeTransfersLocally(
+                            nextTransfers.map((transfer) => transfer.id),
+                        );
+                    }
                     setShowQueue(true);
                     setTransferQueueError(
                         response.message ?? "部分文件下载失败",
@@ -1225,6 +1615,31 @@ function App() {
                 setTransferQueueError("无法启动下载任务");
             });
         return true;
+    }
+
+    function renderTransferQueue() {
+        return (
+            <TransferQueuePanel
+                transfers={transfers}
+                isExpanded={showQueue}
+                showCompleted={showCompletedTransfers}
+                errorMessage={transferQueueError}
+                onToggleExpanded={() => setShowQueue(!showQueue)}
+                onToggleCompleted={() =>
+                    setShowCompletedTransfers(!showCompletedTransfers)
+                }
+                onDismissError={() => setTransferQueueError(null)}
+                onPause={pauseTransfer}
+                onResume={resumeTransfer}
+                onCancel={cancelTransfer}
+                onRemove={removeTransfer}
+                onOpenLocation={(localPath) =>
+                    void openLocalPath(localPath)
+                }
+                verificationMode={verificationMode}
+                onVerificationModeChange={setVerificationMode}
+            />
+        );
     }
 
     return (
@@ -1253,7 +1668,13 @@ function App() {
                     <WindowControls />
                 </header>
 
-                <div className="workspace">
+                <div
+                    className={[
+                        "workspace",
+                        `workspace-${activeSection}`,
+                        showQueue ? "queue-expanded" : "queue-collapsed",
+                    ].join(" ")}
+                >
                     <Sidebar
                         active={activeSection}
                         onSelect={(section) => {
@@ -1263,7 +1684,15 @@ function App() {
                     />
 
                     {activeSection === "send" && (
-                        <section className="content-panel send-panel">
+                        <section
+                            className={[
+                                "content-panel",
+                                "send-panel",
+                                pickedFiles.length > 0
+                                    ? "has-staged-files"
+                                    : "is-awaiting-files",
+                            ].join(" ")}
+                        >
                         <div className="content-header">
                             <div>
                                 <p className="eyebrow">远程目标</p>
@@ -1365,6 +1794,8 @@ function App() {
                             </div>
                         </div>
 
+                        <div className="send-dashboard">
+                            <div className="send-main-column">
                         {/* 设备卡片列表 */}
                         <div className="device-grid" aria-label="远程目标">
                             {isCheckingTargets && devices.length === 0 && (
@@ -1401,7 +1832,7 @@ function App() {
                                             setTargetConfigError(null);
                                         }}
                                         onSendToDevice={() =>
-                                            handleSendToDevice(device)
+                                            void handleSendToDevice(device)
                                         }
                                         isDragOver={
                                             dragOverDeviceId === device.id
@@ -1426,7 +1857,9 @@ function App() {
                         {/* 文件选择区域 */}
                         <FilePickerArea
                             onDropFiles={handleDropFiles}
-                            onOpenFilePicker={handleOpenFilePicker}
+                            onOpenFilePicker={() =>
+                                void handleOpenFilePicker()
+                            }
                             isInspecting={isInspectingDroppedPaths}
                             pickedFiles={pickedFiles}
                             onRemove={(ids) => {
@@ -1446,6 +1879,23 @@ function App() {
                                 setDragOverDeviceId(null);
                             }}
                         />
+                                {renderTransferQueue()}
+                            </div>
+                            <SendDashboardAside
+                                historyEntries={historyEntries}
+                                isLoadingHistory={isLoadingHistory}
+                                historyError={historyError}
+                                devices={devices}
+                                isCheckingTargets={isCheckingTargets}
+                                onViewHistory={() =>
+                                    setActiveSection("history")
+                                }
+                                onPickLocation={handleOpenFilePicker}
+                                onRefreshTargets={() =>
+                                    void refreshTargets()
+                                }
+                            />
+                        </div>
                         </section>
                     )}
 
@@ -1455,6 +1905,7 @@ function App() {
                                 devices={devices}
                                 isCheckingTargets={isCheckingTargets}
                                 onRefreshTargets={() => void refreshTargets()}
+                                onEnsureIdentity={ensureDeviceIdentity}
                                 onDownload={handleDownloadFiles}
                             />
                         </section>
@@ -1487,26 +1938,7 @@ function App() {
                         />
                     )}
 
-                    <TransferQueuePanel
-                        transfers={transfers}
-                        isExpanded={showQueue}
-                        showCompleted={showCompletedTransfers}
-                        errorMessage={transferQueueError}
-                        onToggleExpanded={() => setShowQueue(!showQueue)}
-                        onToggleCompleted={() =>
-                            setShowCompletedTransfers(!showCompletedTransfers)
-                        }
-                        onDismissError={() => setTransferQueueError(null)}
-                        onPause={pauseTransfer}
-                        onResume={resumeTransfer}
-                        onCancel={cancelTransfer}
-                        onRemove={removeTransfer}
-                        onOpenLocation={(localPath) =>
-                            void openLocalPath(localPath)
-                        }
-                        verificationMode={verificationMode}
-                        onVerificationModeChange={setVerificationMode}
-                    />
+                    {activeSection !== "send" && renderTransferQueue()}
                 </div>
                 {sshImportCandidates && (
                     <SshImportPanel
@@ -1544,6 +1976,13 @@ function App() {
                                 ? handleDeleteTarget
                                 : undefined
                         }
+                    />
+                )}
+                {identityUnlock && (
+                    <PassphraseDialog
+                        identityLabel={`${identityUnlock.targetName} · ${getIdentityDisplayName(identityUnlock.identityFile)}`}
+                        onCancel={() => resolveIdentityUnlock(false)}
+                        onUnlock={unlockIdentityForSession}
                     />
                 )}
                 {confirmDialog && (

@@ -1,5 +1,5 @@
 import type { PickedFile } from "../types";
-import { Folder, LoaderCircle, X, Plus } from "lucide-react";
+import { Folder, LoaderCircle, Plus, Trash2, X } from "lucide-react";
 import { UploadCloud } from "lucide-react";
 import {
     File as FileIcon,
@@ -72,6 +72,9 @@ function DropZone({ onOpenFilePicker, disabled }: DropZoneProps) {
             <span className="drop-zone-hint">
                 文件或文件夹均可，也可以点击图标选择
             </span>
+            <span className="drop-zone-paste-hint">
+                也可直接粘贴剪贴板图片
+            </span>
             <JustawayAccent />
         </div>
     );
@@ -92,7 +95,7 @@ export function formatSize(size: number) {
     } else return `${(size / 1024 / 1024 / 1024 / 1024).toFixed(1)}TB`;
 }
 
-function getFileIcon(file: PickedFile) {
+function getFileIcon(file: PickedFile, size = 40) {
     const fileName = file.name.toLowerCase();
     if (
         file.type?.startsWith("image/") ||
@@ -100,17 +103,17 @@ function getFileIcon(file: PickedFile) {
             fileName.endsWith(suffix),
         )
     ) {
-        return <Image size={40} />;
+        return <Image size={size} />;
     }
     if (file.type?.startsWith("video/")) {
-        return <Video size={40} />;
+        return <Video size={size} />;
     }
     if (
         [".mp4", ".mov", ".avi", ".mkv", ".webm"].some((suffix) =>
             fileName.endsWith(suffix),
         )
     ) {
-        return <Video size={40} />;
+        return <Video size={size} />;
     }
     if (
         file.type?.startsWith("audio/") ||
@@ -118,22 +121,22 @@ function getFileIcon(file: PickedFile) {
             fileName.endsWith(suffix),
         )
     ) {
-        return <Music size={40} />;
+        return <Music size={size} />;
     }
     if (
         [".zip", ".rar", ".7z", ".tar", ".gz"].some((suffix) =>
             fileName.endsWith(suffix),
         )
     ) {
-        return <FileArchive size={40} />;
+        return <FileArchive size={size} />;
     }
     if (
         [".md", ".txt", ".pdf", ".doc", ".docx"].some((suffix) =>
             fileName.endsWith(suffix),
         )
     ) {
-        return <FileText size={40} />;
-    } else return <FileIcon size={40} />;
+        return <FileText size={size} />;
+    } else return <FileIcon size={size} />;
 }
 
 function PickedFileList({
@@ -169,44 +172,96 @@ function PickedFileList({
         }
     }
 
+    const totalSize = pickedFiles.reduce(
+        (total, file) => total + file.size,
+        0,
+    );
+
+    function handleDragStart(event: DragEvent<HTMLDivElement>) {
+        if (
+            event.target instanceof Element &&
+            event.target.closest("button")
+        ) {
+            event.preventDefault();
+            return;
+        }
+
+        dragPreviewRef.current?.remove();
+
+        const dragPreview = createFileDragPreview(pickedFiles.length);
+        dragPreviewRef.current = dragPreview;
+
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData("text/plain", "picked-files");
+        event.dataTransfer.setDragImage(dragPreview, 64, 28);
+        onFilesDragStart();
+    }
+
+    function handleDragEnd() {
+        dragPreviewRef.current?.remove();
+        dragPreviewRef.current = null;
+        onFilesDragEnd();
+    }
+
     return (
-        <div
-            className="file-picker-filled"
-            onWheel={(event) => {
-                event.currentTarget.scrollLeft += event.deltaY;
-            }}
-            draggable
-            onDragStart={(event) => {
-                dragPreviewRef.current?.remove();
-
-                const dragPreview = createFileDragPreview(pickedFiles.length);
-                dragPreviewRef.current = dragPreview;
-
-                event.dataTransfer.effectAllowed = "copy";
-                event.dataTransfer.setData("text/plain", "picked-files");
-                event.dataTransfer.setDragImage(dragPreview, 64, 28);
-                onFilesDragStart();
-            }}
-            onDragEnd={() => {
-                dragPreviewRef.current?.remove();
-                dragPreviewRef.current = null;
-                onFilesDragEnd();
-            }}
-        >
-            <div className="picked-file-list">
+        <div className="file-picker-filled">
+            <header className="picked-files-header">
+                <div className="picked-files-summary">
+                    <span>待发送</span>
+                    <strong>
+                        {pickedFiles.length} 个文件 · {formatSize(totalSize)}
+                    </strong>
+                </div>
+                <span className="picked-files-send-hint">
+                    点击上方设备，或拖动此清单发送
+                </span>
+                <div className="picked-files-actions">
+                    <button type="button" onClick={onOpenFilePicker}>
+                        <Plus size={14} />
+                        继续添加
+                    </button>
+                    <button
+                        className="is-danger"
+                        type="button"
+                        onClick={() =>
+                            onRemove(pickedFiles.map((file) => file.id))
+                        }
+                    >
+                        <Trash2 size={14} />
+                        清空
+                    </button>
+                </div>
+            </header>
+            <div
+                className="picked-file-list"
+                draggable
+                onDragStart={handleDragStart}
+                onDragEnd={handleDragEnd}
+                title="拖到上方在线设备发送"
+            >
                 {[...folderGroups.values()].map((group) => {
-                    const totalSize = group.files.reduce(
+                    const groupSize = group.files.reduce(
                         (total, file) => total + file.size,
                         0,
                     );
                     return (
                         <div
                             key={group.id}
-                            className="picked-file-card picked-folder-card"
+                            className="picked-file-row is-folder"
                             title={`${group.name} · ${group.files.length} 个文件`}
                         >
+                            <span className="picked-file-row-icon picked-folder-icon">
+                                <Folder size={21} />
+                            </span>
+                            <span className="picked-file-row-copy">
+                                <strong>{group.name}</strong>
+                                <small>{group.files.length} 个文件</small>
+                            </span>
+                            <span className="picked-file-row-size">
+                                {formatSize(groupSize)}
+                            </span>
                             <button
-                                className="picked-file-remove"
+                                className="picked-file-row-remove"
                                 type="button"
                                 onClick={() =>
                                     onRemove(
@@ -214,55 +269,41 @@ function PickedFileList({
                                     )
                                 }
                                 aria-label={`移除文件夹${group.name}`}
+                                title={`移除${group.name}`}
                             >
-                                <X size={12} strokeWidth={2} />
+                                <X size={14} strokeWidth={2} />
                             </button>
-                            <span className="picked-file-icon picked-folder-icon">
-                                <Folder size={40} />
-                            </span>
-                            <strong className="picked-file-name">
-                                {group.name}
-                            </strong>
-                            <span className="picked-file-size">
-                                {group.files.length} 个 · {formatSize(totalSize)}
-                            </span>
                         </div>
                     );
                 })}
                 {pickedFiles
                     .filter((file) => !file.folderGroupId)
                     .map((file) => (
-                    <div
-                        key={file.id}
-                        className="picked-file-card"
-                        title={file.name}
-                    >
-                        <button
-                            className="picked-file-remove"
-                            type="button"
-                            onClick={() => onRemove([file.id])}
-                            aria-label={`移除${file.name}`}
+                        <div
+                            key={file.id}
+                            className="picked-file-row"
+                            title={file.name}
                         >
-                            <X size={12} strokeWidth={2} />
-                        </button>
-                        <span className="picked-file-icon">
-                            {getFileIcon(file)}
-                        </span>
-                        <strong className="picked-file-name">
-                            {file.name}
-                        </strong>
-                        <span className="picked-file-size">
-                            {formatSize(file.size)}
-                        </span>
-                    </div>
+                            <span className="picked-file-row-icon">
+                                {getFileIcon(file, 21)}
+                            </span>
+                            <span className="picked-file-row-copy">
+                                <strong>{file.name}</strong>
+                            </span>
+                            <span className="picked-file-row-size">
+                                {formatSize(file.size)}
+                            </span>
+                            <button
+                                className="picked-file-row-remove"
+                                type="button"
+                                onClick={() => onRemove([file.id])}
+                                aria-label={`移除${file.name}`}
+                                title={`移除${file.name}`}
+                            >
+                                <X size={14} strokeWidth={2} />
+                            </button>
+                        </div>
                     ))}
-                <button
-                    type="button"
-                    onClick={onOpenFilePicker}
-                    className="file-picker-add"
-                >
-                    <Plus />
-                </button>
             </div>
         </div>
     );
@@ -277,6 +318,21 @@ export function FilePickerArea({
     onFilesDragEnd,
     isInspecting = false,
 }: FilePickerAreaProps) {
+    const folderGroupIds = new Set(
+        pickedFiles.flatMap((file) =>
+            file.folderGroupId ? [file.folderGroupId] : [],
+        ),
+    );
+    const visibleEntryCount =
+        folderGroupIds.size +
+        pickedFiles.filter((file) => !file.folderGroupId).length;
+    const fileListDensity =
+        visibleEntryCount <= 2
+            ? "is-compact"
+            : visibleEntryCount <= 4
+              ? "is-medium"
+              : "is-scrollable";
+
     async function handleDrop(event: DragEvent) {
         const files = Array.from(event.dataTransfer.files);
         event.preventDefault();
@@ -289,7 +345,7 @@ export function FilePickerArea({
             className={
                 pickedFiles.length === 0
                     ? "file-picker-area is-empty"
-                    : "file-picker-area has-files"
+                    : `file-picker-area has-files ${fileListDensity}`
             }
             aria-busy={isInspecting}
             onDrop={(event) => {

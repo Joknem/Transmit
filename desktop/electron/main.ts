@@ -1,6 +1,7 @@
 import {
     app,
     BrowserWindow,
+    clipboard,
     dialog,
     ipcMain,
     shell,
@@ -13,12 +14,17 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import {
+    captureClipboardImage,
+    cleanupClipboardImageCache,
+} from "./clipboard-image-cache.js";
+import {
     flushDeviceConfig,
     mutateDeviceConfig,
     readDeviceConfig,
     type TargetConfigRecord,
 } from "./device-config.js";
 import { inspectDroppedPaths } from "./dropped-files.js";
+import { validatePickFilesRequest } from "./file-picker.js";
 import { setDurableJsonEventListener } from "./durable-json.js";
 import {
     flushDiagnosticLogs,
@@ -27,9 +33,9 @@ import {
     logDiagnostic,
 } from "./diagnostic-log.js";
 import type {
-    AuthorizeSshKeyRequest,
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
+    CaptureClipboardImageResponse,
     ClearTransferHistoryResponse,
     CreateTargetRequest,
     CreateTargetResponse,
@@ -43,16 +49,19 @@ import type {
     ListRecoverableTransfersResponse,
     OpenLocalPathRequest,
     OpenLocalPathResponse,
+    PickFilesRequest,
     PickedFilePayload,
     PickDownloadDirectoryResponse,
     PickSshIdentityResponse,
+    PrepareRemoteDestinationRequest,
+    PrepareRemoteDestinationResponse,
     PrepareRemoteDownloadRequest,
     PrepareRemoteDownloadResponse,
     RecoverTransfersRequest,
     SendFilesRequest,
     SendFilesResponse,
-    SshAuthenticationRequest,
     SshAuthenticationResponse,
+    SshIdentityAccessResponse,
     TargetPayload,
     TargetType,
     TransferControlRequest,
@@ -63,12 +72,28 @@ import type {
     TransferProgressEvent,
     UpdateTargetRequest,
     UpdateTargetResponse,
+    UnlockSshIdentityResponse,
 } from "./ipc.js";
 import {
     authorizeSshKey,
-    inspectSshIdentity,
+    beginSshCredentialShutdown,
+    clearSshSessionCredentials,
+    getSshIdentityStatus,
+    resolveSshIdentityPathForPreflight,
     testSshAuthentication,
+    unlockSshIdentity,
 } from "./ssh-auth.js";
+import {
+    validateAuthorizeSshKeyRequest,
+    validateBrowseRemoteDirectoryRequest,
+    validateIdentityStatusRequest,
+    validatePrepareRemoteDestinationRequest,
+    validatePrepareRemoteDownloadRequest,
+    validateSshAuthenticationRequest,
+    validateTransferConnectionEnvelope,
+    validateUnlockSshIdentityRequest,
+} from "./ssh-ipc-validation.js";
+import { preflightSshIdentity } from "./ssh-preflight.js";
 import { classifyTransferError } from "./transfer-errors.js";
 import {
     readUserSshTargets,
@@ -82,6 +107,7 @@ import {
     isTransferActive,
     pauseTransfer,
     prepareRemoteDownload,
+    prepareRemoteUploadDestination,
     resumeTransfer,
     sendFilesWithSftp,
     type TransferCheckpoint,
@@ -106,6 +132,7 @@ import {
     removeTransferJournalBatchIfFinalized,
     updateTransferJournalLayout,
     updateTransferJournalTask,
+    updateTransferJournalTasks,
     type PersistedTransferTask,
     type TransferJournalBatch,
 } from "./transfer-journal.js";
@@ -121,12 +148,17 @@ if (process.platform === "win32") {
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 let activeTransferOperations = 0;
 const activeTransferPromises = new Set<Promise<unknown>>();
+const activeSshOperationPromises = new Set<Promise<unknown>>();
+const activeClipboardOperationPromises = new Set<Promise<unknown>>();
+let isCapturingClipboardImage = false;
 let allowExitWithActiveTransfers = false;
 let isPreparingToExit = false;
 let exitPreparationPromise: Promise<void> | undefined;
 let closeConfirmationPromise: Promise<void> | undefined;
 const claimedTransferTaskIds = new Set<string>();
 let recoveryOperationQueue: Promise<void> = Promise.resolve();
+
+process.once("exit", clearSshSessionCredentials);
 
 async function trackActiveTransfer<T>(operation: () => Promise<T>) {
     activeTransferOperations += 1;
@@ -137,6 +169,26 @@ async function trackActiveTransfer<T>(operation: () => Promise<T>) {
     } finally {
         activeTransferOperations -= 1;
         activeTransferPromises.delete(operationPromise);
+    }
+}
+
+async function trackSshOperation<T>(operation: () => Promise<T>) {
+    const operationPromise = Promise.resolve().then(operation);
+    activeSshOperationPromises.add(operationPromise);
+    try {
+        return await operationPromise;
+    } finally {
+        activeSshOperationPromises.delete(operationPromise);
+    }
+}
+
+async function trackClipboardOperation<T>(operation: () => Promise<T>) {
+    const operationPromise = Promise.resolve().then(operation);
+    activeClipboardOperationPromises.add(operationPromise);
+    try {
+        return await operationPromise;
+    } finally {
+        activeClipboardOperationPromises.delete(operationPromise);
     }
 }
 
@@ -158,11 +210,24 @@ function hasActiveTransfers() {
 }
 
 async function waitForTransferOperations() {
-    const pendingOperations = [
-        ...activeTransferPromises,
-        recoveryOperationQueue,
-    ];
-    await Promise.allSettled(pendingOperations);
+    while (true) {
+        const recoverySnapshot = recoveryOperationQueue;
+        const pendingOperations = [
+            ...activeTransferPromises,
+            ...activeSshOperationPromises,
+            ...activeClipboardOperationPromises,
+            recoverySnapshot,
+        ];
+        await Promise.allSettled(pendingOperations);
+        if (
+            activeTransferPromises.size === 0 &&
+            activeSshOperationPromises.size === 0 &&
+            activeClipboardOperationPromises.size === 0 &&
+            recoveryOperationQueue === recoverySnapshot
+        ) {
+            return;
+        }
+    }
 }
 
 function prepareForExit() {
@@ -171,6 +236,7 @@ function prepareForExit() {
     }
 
     isPreparingToExit = true;
+    beginSshCredentialShutdown();
     exitPreparationPromise = (async () => {
         let interruptedIds: string[] = [];
         try {
@@ -193,6 +259,7 @@ function prepareForExit() {
         }
 
         await waitForTransferOperations();
+        clearSshSessionCredentials();
 
         await markUnfinishedTransfersInterrupted().catch((error) => {
             reportDiagnostic(
@@ -274,6 +341,16 @@ function isTargetType(type: string): type is TargetType {
     return type === "pc" || type === "nas" || type === "smartphone";
 }
 
+function getTargetAccent(type: TargetType): TargetPayload["accent"] {
+    if (type === "nas") {
+        return "teal";
+    }
+    if (type === "smartphone") {
+        return "green";
+    }
+    return "blue";
+}
+
 function mapTargetToDevice(
     target: TargetConfigRecord,
     state: TargetPayload["state"],
@@ -287,7 +364,7 @@ function mapTargetToDevice(
         detail,
         state,
         type: target.type,
-        accent: target.source === "ssh-import" ? "indigo" : "green",
+        accent: getTargetAccent(target.type),
         host: target.host,
         port: target.port,
         username: target.username,
@@ -310,7 +387,7 @@ function mapSshTargetToDevice(
         detail: target.user ? `${target.user}@${resolvedHost}` : resolvedHost,
         state,
         type: "pc",
-        accent: "indigo",
+        accent: getTargetAccent("pc"),
         host: resolvedHost,
         port: target.port,
         username: target.user,
@@ -574,8 +651,24 @@ ipcMain.handle(
     },
 );
 
-ipcMain.handle("files:pick", async (): Promise<PickedFilePayload[]> => {
+ipcMain.handle("files:pick", async (
+    _event,
+    request?: PickFilesRequest,
+): Promise<PickedFilePayload[]> => {
+    if (isPreparingToExit) {
+        return [];
+    }
+
+    const validation = validatePickFilesRequest(request);
+    if (!validation.ok) {
+        reportDiagnostic("warn", "files", "invalid-file-picker-request");
+        return [];
+    }
+
     const result = await dialog.showOpenDialog({
+        defaultPath: validation.location
+            ? app.getPath(validation.location)
+            : undefined,
         properties: ["openFile", "multiSelections"],
     });
 
@@ -598,6 +691,51 @@ ipcMain.handle("files:pick", async (): Promise<PickedFilePayload[]> => {
 });
 
 ipcMain.handle(
+    "clipboard:capture-image",
+    async (): Promise<CaptureClipboardImageResponse> => {
+        if (isPreparingToExit) {
+            return { ok: false, message: "应用正在退出" };
+        }
+        if (isCapturingClipboardImage) {
+            return { ok: false, message: "正在处理上一张剪贴板图片" };
+        }
+
+        isCapturingClipboardImage = true;
+        try {
+            return await trackClipboardOperation(async () => {
+                if (isPreparingToExit) {
+                    return { ok: false, message: "应用正在退出" };
+                }
+                try {
+                    const file = await captureClipboardImage(
+                        clipboard.readImage(),
+                        app.getPath("userData"),
+                    );
+                    return { ok: true, file };
+                } catch (error) {
+                    reportDiagnostic(
+                        "warn",
+                        "clipboard",
+                        "image-capture-failed",
+                        { error },
+                    );
+                    const safeMessage =
+                        error instanceof Error &&
+                        /^(剪贴板|无法读取剪贴板|无法为剪贴板)/.test(
+                            error.message,
+                        )
+                            ? error.message
+                            : "无法保存剪贴板图片";
+                    return { ok: false, message: safeMessage };
+                }
+            });
+        } finally {
+            isCapturingClipboardImage = false;
+        }
+    },
+);
+
+ipcMain.handle(
     "files:inspect-dropped",
     (
         _event,
@@ -608,6 +746,13 @@ ipcMain.handle(
 ipcMain.handle(
     "ssh-auth:pick-identity",
     async (): Promise<PickSshIdentityResponse> => {
+        if (isPreparingToExit) {
+            return {
+                ok: false,
+                status: "error",
+                message: "应用正在退出",
+            };
+        }
         const result = await dialog.showOpenDialog({
             title: "选择 SSH 私钥或公钥",
             defaultPath: path.join(os.homedir(), ".ssh"),
@@ -615,38 +760,192 @@ ipcMain.handle(
             filters: [{ name: "SSH 密钥", extensions: ["*"] }],
         });
         if (result.canceled || result.filePaths.length === 0) {
-            return { ok: false };
+            return { ok: false, status: "error" };
         }
-
-        try {
-            const identity = await inspectSshIdentity(result.filePaths[0]);
-            return { ok: true, identity: identity.summary };
-        } catch (error) {
+        if (isPreparingToExit) {
             return {
                 ok: false,
-                message:
-                    error instanceof Error
-                        ? error.message
-                        : "无法读取 SSH 密钥",
+                status: "error",
+                message: "应用正在退出",
             };
         }
+
+        return trackSshOperation(() => {
+            if (isPreparingToExit) {
+                return Promise.resolve({
+                    ok: false as const,
+                    status: "error" as const,
+                    message: "应用正在退出",
+                });
+            }
+            return getSshIdentityStatus(result.filePaths[0]);
+        });
+    },
+);
+
+ipcMain.handle(
+    "ssh-auth:identity-status",
+    async (
+        _event,
+        request: unknown,
+    ): Promise<SshIdentityAccessResponse> => {
+        if (isPreparingToExit) {
+            return {
+                ok: false,
+                status: "error",
+                message: "应用正在退出",
+            };
+        }
+        const validation = validateIdentityStatusRequest(request);
+        if (!validation.ok) {
+            return {
+                ok: false,
+                status: "error",
+                message: validation.message,
+            };
+        }
+        return trackSshOperation(() => {
+            if (isPreparingToExit) {
+                return Promise.resolve({
+                    ok: false as const,
+                    status: "error" as const,
+                    message: "应用正在退出",
+                });
+            }
+            return (async (): Promise<SshIdentityAccessResponse> => {
+                if (
+                    !validation.value.identityFile &&
+                    process.env.SSH_AUTH_SOCK
+                ) {
+                    return {
+                        ok: true,
+                        status: "ready",
+                        message: "将使用 SSH Agent",
+                    };
+                }
+                const identityFile =
+                    await resolveSshIdentityPathForPreflight(
+                        validation.value.identityFile,
+                    );
+                if (!identityFile) {
+                    return {
+                        ok: false,
+                        status: "error",
+                        message: "未找到可用的 SSH 私钥",
+                    };
+                }
+                if (isPreparingToExit) {
+                    return {
+                        ok: false,
+                        status: "error",
+                        message: "应用正在退出",
+                    };
+                }
+                return getSshIdentityStatus(identityFile);
+            })();
+        });
+    },
+);
+
+ipcMain.handle(
+    "ssh-auth:unlock-identity",
+    async (
+        _event,
+        request: unknown,
+    ): Promise<UnlockSshIdentityResponse> => {
+        if (isPreparingToExit) {
+            return {
+                ok: false,
+                status: "error",
+                message: "应用正在退出",
+            };
+        }
+        const validation = validateUnlockSshIdentityRequest(request);
+        if (!validation.ok) {
+            return {
+                ok: false,
+                status:
+                    validation.field === "passphrase"
+                        ? "passphrase-required"
+                        : "error",
+                identityFile: validation.identityFile,
+                message: validation.message,
+            };
+        }
+        return trackSshOperation(() => {
+            if (isPreparingToExit) {
+                return Promise.resolve({
+                    ok: false as const,
+                    status: "error" as const,
+                    message: "应用正在退出",
+                });
+            }
+            return unlockSshIdentity(
+                validation.value.identityFile,
+                validation.value.passphrase,
+            );
+        });
     },
 );
 
 ipcMain.handle(
     "ssh-auth:test",
-    (
+    async (
         _event,
-        request: SshAuthenticationRequest,
-    ): Promise<SshAuthenticationResponse> => testSshAuthentication(request),
+        request: unknown,
+    ): Promise<SshAuthenticationResponse> => {
+        if (isPreparingToExit) {
+            return { ok: false, status: "error", message: "应用正在退出" };
+        }
+        const validation = validateSshAuthenticationRequest(request);
+        if (!validation.ok) {
+            return {
+                ok: false,
+                status: "error",
+                message: validation.message,
+            };
+        }
+        return trackSshOperation(() => {
+            if (isPreparingToExit) {
+                return Promise.resolve({
+                    ok: false as const,
+                    status: "error" as const,
+                    message: "应用正在退出",
+                });
+            }
+            return testSshAuthentication(validation.value);
+        });
+    },
 );
 
 ipcMain.handle(
     "ssh-auth:authorize",
-    (
+    async (
         _event,
-        request: AuthorizeSshKeyRequest,
-    ): Promise<SshAuthenticationResponse> => authorizeSshKey(request),
+        request: unknown,
+    ): Promise<SshAuthenticationResponse> => {
+        if (isPreparingToExit) {
+            return { ok: false, status: "error", message: "应用正在退出" };
+        }
+        const validation = validateAuthorizeSshKeyRequest(request);
+        if (!validation.ok) {
+            return {
+                ok: false,
+                status: "error",
+                message: validation.message,
+            };
+        }
+        return trackSshOperation(() => {
+            if (isPreparingToExit) {
+                return Promise.resolve({
+                    ok: false as const,
+                    status: "error" as const,
+                    message: "应用正在退出",
+                });
+            }
+            return authorizeSshKey(validation.value);
+        });
+    },
 );
 
 
@@ -686,6 +985,7 @@ type HistoryEmitterOptions = {
     targetName: string;
     targetHost: string;
     destination?: string;
+    initialTasks?: PersistedTransferTask[];
 };
 
 function createHistoryEmitter(options: HistoryEmitterOptions) {
@@ -695,10 +995,25 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
     const filesById = new Map(
         options.files.map((file) => [file.id, file] as const),
     );
+    const initializedAt = Date.now();
     const lastPersistedUpdates = new Map<
         string,
         { at: number; transferredBytes: number; status: TransferProgressEvent["status"] }
+    >(
+        options.initialTasks?.map((task) => [
+            task.id,
+            {
+                at: initializedAt,
+                transferredBytes: task.transferredBytes,
+                status: task.status,
+            },
+        ]) ?? [],
+    );
+    const pendingJournalUpdates = new Map<
+        string,
+        Parameters<typeof updateTransferJournalTask>[2]
     >();
+    let journalFlushTimer: NodeJS.Timeout | undefined;
 
     const queueWrite = (operation: () => Promise<unknown>) => {
         writeQueue = writeQueue.then(async () => {
@@ -711,6 +1026,44 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
                 });
             }
         });
+    };
+
+    const flushPendingJournalUpdates = () => {
+        if (journalFlushTimer) {
+            clearTimeout(journalFlushTimer);
+            journalFlushTimer = undefined;
+        }
+        if (!options.batchId || pendingJournalUpdates.size === 0) {
+            return;
+        }
+        const updates = [...pendingJournalUpdates].map(
+            ([taskId, patch]) => ({ taskId, patch }),
+        );
+        pendingJournalUpdates.clear();
+        queueWrite(async () => {
+            const updated = await updateTransferJournalTasks(
+                options.batchId!,
+                updates,
+            );
+            if (!updated) {
+                throw new Error("传输恢复记录中的任务不存在");
+            }
+        });
+    };
+
+    const scheduleJournalUpdate = (
+        taskId: string,
+        patch: Parameters<typeof updateTransferJournalTask>[2],
+    ) => {
+        pendingJournalUpdates.set(taskId, {
+            ...pendingJournalUpdates.get(taskId),
+            ...patch,
+        });
+        if (pendingJournalUpdates.size >= 64) {
+            flushPendingJournalUpdates();
+            return;
+        }
+        journalFlushTimer ??= setTimeout(flushPendingJournalUpdates, 120);
     };
 
     return {
@@ -751,29 +1104,18 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
                     status: update.status,
                 });
                 if (!terminal) {
-                    queueWrite(async () => {
-                        const updated = await updateTransferJournalTask(
-                            options.batchId!,
-                            update.id,
-                            {
-                                status: update.status,
-                                transferredBytes: update.transferredBytes,
-                                ...(update.errorMessage
-                                    ? { errorMessage: update.errorMessage }
-                                    : {}),
-                                ...(update.errorCode
-                                    ? { errorCode: update.errorCode }
-                                    : {}),
-                                ...(update.retryable === undefined
-                                    ? {}
-                                    : { retryable: update.retryable }),
-                            },
-                        );
-                        if (!updated) {
-                            throw new Error(
-                                "传输恢复记录中的任务不存在",
-                            );
-                        }
+                    scheduleJournalUpdate(update.id, {
+                        status: update.status,
+                        transferredBytes: update.transferredBytes,
+                        ...(update.errorMessage
+                            ? { errorMessage: update.errorMessage }
+                            : {}),
+                        ...(update.errorCode
+                            ? { errorCode: update.errorCode }
+                            : {}),
+                        ...(update.retryable === undefined
+                            ? {}
+                            : { retryable: update.retryable }),
                     });
                 }
             }
@@ -794,6 +1136,11 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
             }
 
             if (terminal) {
+                pendingJournalUpdates.delete(update.id);
+                if (pendingJournalUpdates.size === 0 && journalFlushTimer) {
+                    clearTimeout(journalFlushTimer);
+                    journalFlushTimer = undefined;
+                }
                 queueWrite(async () => {
                     const finishedAt = new Date().toISOString();
                     if (options.batchId) {
@@ -854,7 +1201,10 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
                 queueWrite(async () => sendTransferUpdate(update));
             }
         },
-        waitForWrites: () => writeQueue,
+        waitForWrites: async () => {
+            flushPendingJournalUpdates();
+            await writeQueue;
+        },
         hasWriteFailure: () => writeFailed,
     };
 }
@@ -999,6 +1349,7 @@ async function executeJournalBatch(
             batch.direction === "send"
                 ? batch.request.dest
                 : batch.request.localDirectory,
+        initialTasks: selectedTasks,
     });
     let reliabilityWriteFailed = false;
     const reliability = createReliabilityOptions(
@@ -1155,6 +1506,13 @@ ipcMain.handle("history:list", (): Promise<TransferHistoryItem[]> =>
     listTransferHistory(),
 );
 
+function includeResolvedIdentity<T extends object>(
+    response: T,
+    identityFile: string | undefined,
+): T & { identityFile?: string } {
+    return identityFile ? { ...response, identityFile } : response;
+}
+
 ipcMain.handle(
     "history:clear",
     async (): Promise<ClearTransferHistoryResponse> => {
@@ -1168,27 +1526,71 @@ ipcMain.handle(
 
 ipcMain.handle(
     "transfer:send",
-    async (_event, payload: SendFilesRequest): Promise<SendFilesResponse> => {
+    async (_event, payload: unknown): Promise<SendFilesResponse> => {
         if (isPreparingToExit) {
             return { ok: false, taskIds: [], message: "应用正在退出" };
         }
+        const validation = validateTransferConnectionEnvelope<SendFilesRequest>(
+            payload,
+            "send",
+        );
+        if (!validation.ok) {
+            return { ok: false, taskIds: [], message: validation.message };
+        }
+        const validatedPayload = validation.value;
         return trackActiveTransfer(async () => {
             if (isPreparingToExit) {
                 return { ok: false, taskIds: [], message: "应用正在退出" };
             }
-            if (payload.files.length === 0) {
-                return sendFilesWithSftp(payload, sendTransferUpdate);
+            const identityCheck = await preflightSshIdentity(
+                validatedPayload.identityFile,
+            );
+            if (!identityCheck.ok) {
+                return {
+                    ok: false,
+                    taskIds: [],
+                    errorCode: identityCheck.errorCode,
+                    identityFile: identityCheck.identityFile,
+                    message: identityCheck.message,
+                };
+            }
+            const preparedPayload: SendFilesRequest =
+                identityCheck.identityFile
+                    ? {
+                          ...validatedPayload,
+                          identityFile: identityCheck.identityFile,
+                      }
+                    : validatedPayload;
+            if (isPreparingToExit) {
+                return { ok: false, taskIds: [], message: "应用正在退出" };
+            }
+            if (preparedPayload.files.length === 0) {
+                const response = await sendFilesWithSftp(
+                    preparedPayload,
+                    sendTransferUpdate,
+                );
+                return includeResolvedIdentity(
+                    response,
+                    preparedPayload.identityFile,
+                );
             }
             try {
-                const batch = await createTransferJournalBatch("send", payload);
+                const batch = await createTransferJournalBatch(
+                    "send",
+                    preparedPayload,
+                );
                 if (isPreparingToExit) {
                     return {
                         ok: false,
-                        taskIds: payload.files.map((file) => file.id),
+                        taskIds: preparedPayload.files.map((file) => file.id),
                         message: "应用正在退出，任务将在下次启动后等待恢复",
                     };
                 }
-                return executeJournalBatch(batch);
+                const response = await executeJournalBatch(batch);
+                return includeResolvedIdentity(
+                    response,
+                    preparedPayload.identityFile,
+                );
             } catch (error) {
                 const classified = classifyTransferError(error, {
                     direction: "send",
@@ -1201,7 +1603,15 @@ ipcMain.handle(
                         message: classified.message,
                     };
                 }
-                return reportJournalCreationFailure("send", payload, error);
+                const response = await reportJournalCreationFailure(
+                    "send",
+                    preparedPayload,
+                    error,
+                );
+                return includeResolvedIdentity(
+                    response,
+                    preparedPayload.identityFile,
+                );
             }
         });
     },
@@ -1209,19 +1619,185 @@ ipcMain.handle(
 
 ipcMain.handle(
     "remote:browse",
-    (
+    async (
         _event,
-        request: BrowseRemoteDirectoryRequest,
-    ): Promise<BrowseRemoteDirectoryResponse> => browseRemoteDirectory(request),
+        request: unknown,
+    ): Promise<BrowseRemoteDirectoryResponse> => {
+        if (isPreparingToExit) {
+            return { ok: false, entries: [], message: "应用正在退出" };
+        }
+        const validation = validateBrowseRemoteDirectoryRequest(request);
+        if (!validation.ok) {
+            return { ok: false, entries: [], message: validation.message };
+        }
+        return trackSshOperation(async () => {
+            if (isPreparingToExit) {
+                return { ok: false, entries: [], message: "应用正在退出" };
+            }
+            const identityCheck = await preflightSshIdentity(
+                validation.value.identityFile,
+            );
+            if (!identityCheck.ok) {
+                return {
+                    ok: false,
+                    entries: [],
+                    errorCode: identityCheck.errorCode,
+                    identityFile: identityCheck.identityFile,
+                    message: identityCheck.message,
+                };
+            }
+            const preparedRequest: BrowseRemoteDirectoryRequest =
+                identityCheck.identityFile
+                    ? {
+                          ...validation.value,
+                          identityFile: identityCheck.identityFile,
+                      }
+                    : validation.value;
+            if (isPreparingToExit) {
+                return { ok: false, entries: [], message: "应用正在退出" };
+            }
+            const response = await browseRemoteDirectory(preparedRequest);
+            return includeResolvedIdentity(
+                response,
+                preparedRequest.identityFile,
+            );
+        });
+    },
+);
+
+ipcMain.handle(
+    "remote:prepare-upload-destination",
+    async (
+        _event,
+        request: unknown,
+    ): Promise<PrepareRemoteDestinationResponse> => {
+        if (isPreparingToExit) {
+            return { ok: false, message: "应用正在退出" };
+        }
+        const validation = validatePrepareRemoteDestinationRequest(request);
+        if (!validation.ok) {
+            return { ok: false, message: validation.message };
+        }
+        if (!validation.value.hostKeyFingerprint) {
+            return {
+                ok: false,
+                errorCode: "HOST_KEY_MISMATCH",
+                message: "请先确认远端设备的主机指纹",
+            };
+        }
+        return trackSshOperation(async () => {
+            if (isPreparingToExit) {
+                return { ok: false, message: "应用正在退出" };
+            }
+            const identityCheck = await preflightSshIdentity(
+                validation.value.identityFile,
+            );
+            if (!identityCheck.ok) {
+                return {
+                    ok: false,
+                    errorCode: identityCheck.errorCode,
+                    identityFile: identityCheck.identityFile,
+                    message: identityCheck.message,
+                };
+            }
+            const preparedRequest: PrepareRemoteDestinationRequest =
+                identityCheck.identityFile
+                    ? {
+                          ...validation.value,
+                          identityFile: identityCheck.identityFile,
+                      }
+                    : validation.value;
+            if (isPreparingToExit) {
+                return { ok: false, message: "应用正在退出" };
+            }
+            const response = await prepareRemoteUploadDestination(
+                preparedRequest,
+            );
+            return includeResolvedIdentity(
+                response,
+                preparedRequest.identityFile,
+            );
+        });
+    },
 );
 
 ipcMain.handle(
     "remote:prepare-download",
-    (
+    async (
         _event,
-        request: PrepareRemoteDownloadRequest,
-    ): Promise<PrepareRemoteDownloadResponse> =>
-        prepareRemoteDownload(request),
+        request: unknown,
+    ): Promise<PrepareRemoteDownloadResponse> => {
+        if (isPreparingToExit) {
+            return {
+                ok: false,
+                files: [],
+                directories: [],
+                folders: [],
+                skippedCount: 0,
+                message: "应用正在退出",
+            };
+        }
+        const validation = validatePrepareRemoteDownloadRequest(request);
+        if (!validation.ok) {
+            return {
+                ok: false,
+                files: [],
+                directories: [],
+                folders: [],
+                skippedCount: 0,
+                message: validation.message,
+            };
+        }
+        return trackSshOperation(async () => {
+            if (isPreparingToExit) {
+                return {
+                    ok: false,
+                    files: [],
+                    directories: [],
+                    folders: [],
+                    skippedCount: 0,
+                    message: "应用正在退出",
+                };
+            }
+            const identityCheck = await preflightSshIdentity(
+                validation.value.identityFile,
+            );
+            if (!identityCheck.ok) {
+                return {
+                    ok: false,
+                    files: [],
+                    directories: [],
+                    folders: [],
+                    skippedCount: 0,
+                    errorCode: identityCheck.errorCode,
+                    identityFile: identityCheck.identityFile,
+                    message: identityCheck.message,
+                };
+            }
+            const preparedRequest: PrepareRemoteDownloadRequest =
+                identityCheck.identityFile
+                    ? {
+                          ...validation.value,
+                          identityFile: identityCheck.identityFile,
+                      }
+                    : validation.value;
+            if (isPreparingToExit) {
+                return {
+                    ok: false,
+                    files: [],
+                    directories: [],
+                    folders: [],
+                    skippedCount: 0,
+                    message: "应用正在退出",
+                };
+            }
+            const response = await prepareRemoteDownload(preparedRequest);
+            return includeResolvedIdentity(
+                response,
+                preparedRequest.identityFile,
+            );
+        });
+    },
 );
 
 ipcMain.handle(
@@ -1263,31 +1839,73 @@ ipcMain.handle(
     "transfer:download",
     async (
         _event,
-        payload: DownloadFilesRequest,
+        payload: unknown,
     ): Promise<DownloadFilesResponse> => {
         if (isPreparingToExit) {
             return { ok: false, taskIds: [], message: "应用正在退出" };
         }
+        const validation =
+            validateTransferConnectionEnvelope<DownloadFilesRequest>(
+                payload,
+                "receive",
+            );
+        if (!validation.ok) {
+            return { ok: false, taskIds: [], message: validation.message };
+        }
+        const validatedPayload = validation.value;
         return trackActiveTransfer(async () => {
             if (isPreparingToExit) {
                 return { ok: false, taskIds: [], message: "应用正在退出" };
             }
-            if (payload.files.length === 0) {
-                return downloadFilesWithSftp(payload, sendTransferUpdate);
+            const identityCheck = await preflightSshIdentity(
+                validatedPayload.identityFile,
+            );
+            if (!identityCheck.ok) {
+                return {
+                    ok: false,
+                    taskIds: [],
+                    errorCode: identityCheck.errorCode,
+                    identityFile: identityCheck.identityFile,
+                    message: identityCheck.message,
+                };
+            }
+            const preparedPayload: DownloadFilesRequest =
+                identityCheck.identityFile
+                    ? {
+                          ...validatedPayload,
+                          identityFile: identityCheck.identityFile,
+                      }
+                    : validatedPayload;
+            if (isPreparingToExit) {
+                return { ok: false, taskIds: [], message: "应用正在退出" };
+            }
+            if (preparedPayload.files.length === 0) {
+                const response = await downloadFilesWithSftp(
+                    preparedPayload,
+                    sendTransferUpdate,
+                );
+                return includeResolvedIdentity(
+                    response,
+                    preparedPayload.identityFile,
+                );
             }
             try {
                 const batch = await createTransferJournalBatch(
                     "receive",
-                    payload,
+                    preparedPayload,
                 );
                 if (isPreparingToExit) {
                     return {
                         ok: false,
-                        taskIds: payload.files.map((file) => file.id),
+                        taskIds: preparedPayload.files.map((file) => file.id),
                         message: "应用正在退出，任务将在下次启动后等待恢复",
                     };
                 }
-                return executeJournalBatch(batch);
+                const response = await executeJournalBatch(batch);
+                return includeResolvedIdentity(
+                    response,
+                    preparedPayload.identityFile,
+                );
             } catch (error) {
                 const classified = classifyTransferError(error, {
                     direction: "receive",
@@ -1300,10 +1918,14 @@ ipcMain.handle(
                         message: classified.message,
                     };
                 }
-                return reportJournalCreationFailure(
+                const response = await reportJournalCreationFailure(
                     "receive",
-                    payload,
+                    preparedPayload,
                     error,
+                );
+                return includeResolvedIdentity(
+                    response,
+                    preparedPayload.identityFile,
                 );
             }
         });
@@ -1312,6 +1934,24 @@ ipcMain.handle(
 
 function normalizeTransferIds(ids: string[]) {
     return [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+}
+
+function withResolvedJournalIdentity(
+    batch: TransferJournalBatch,
+    identityFile: string | undefined,
+): TransferJournalBatch {
+    if (!identityFile) {
+        return batch;
+    }
+    return batch.direction === "send"
+        ? {
+              ...batch,
+              request: { ...batch.request, identityFile },
+          }
+        : {
+              ...batch,
+              request: { ...batch.request, identityFile },
+          };
 }
 
 ipcMain.handle(
@@ -1391,8 +2031,25 @@ ipcMain.handle(
                         if (batchIds.size === 0) {
                             continue;
                         }
+                        const identityCheck = await preflightSshIdentity(
+                            batch.request.identityFile,
+                        );
+                        if (!identityCheck.ok) {
+                            return {
+                                ok: false,
+                                errorCode: identityCheck.errorCode,
+                                identityFile: identityCheck.identityFile,
+                                message: identityCheck.message,
+                            };
+                        }
+                        if (isPreparingToExit) {
+                            return { ok: false, message: "应用正在退出" };
+                        }
                         const response = await executeJournalBatch(
-                            batch,
+                            withResolvedJournalIdentity(
+                                batch,
+                                identityCheck.identityFile,
+                            ),
                             batchIds,
                         );
                         if (!response.ok) {
@@ -1805,6 +2462,28 @@ async function reconcilePendingJournalFinalization() {
     }
 }
 
+async function cleanupStaleClipboardImages(shouldAbort = () => false) {
+    const batches = await listTransferJournalBatches();
+    if (shouldAbort()) {
+        return 0;
+    }
+    const referencedPaths = new Set<string>();
+    batches.forEach((batch) => {
+        if (batch.direction !== "send") {
+            return;
+        }
+        batch.request.files.forEach((file) => {
+            if (file.path) {
+                referencedPaths.add(file.path);
+            }
+        });
+    });
+    return cleanupClipboardImageCache(
+        app.getPath("userData"),
+        referencedPaths,
+    );
+}
+
 function controlTransfers(
     request: TransferControlRequest,
     action: (transferId: string) => TransferControlResponse,
@@ -2003,14 +2682,18 @@ if (!hasSingleInstanceLock) {
 
     app.whenReady().then(async () => {
         await initializeDiagnosticLogging().catch(() => undefined);
-        setDurableJsonEventListener((event) =>
-            logDiagnostic(
+        let startupPersistenceWasReset = false;
+        setDurableJsonEventListener((event) => {
+            if (event.kind === "reset-after-corruption") {
+                startupPersistenceWasReset = true;
+            }
+            return logDiagnostic(
                 event.kind === "reset-after-corruption" ? "error" : "warn",
                 "persistence",
                 event.kind,
                 { label: event.label, time: event.time },
-            ),
-        );
+            );
+        });
         process.on("uncaughtExceptionMonitor", (error) => {
             reportDiagnostic("error", "process", "uncaught-exception", {
                 error,
@@ -2025,6 +2708,7 @@ if (!hasSingleInstanceLock) {
             version: app.getVersion(),
             platform: process.platform,
         });
+        let journalRecoverySucceeded = false;
         try {
             await reconcilePendingJournalFinalization();
             const interrupted = await markUnfinishedTransfersInterrupted();
@@ -2035,6 +2719,7 @@ if (!hasSingleInstanceLock) {
                     "unfinished-tasks-restored",
                 );
             }
+            journalRecoverySucceeded = true;
         } catch (error) {
             reportDiagnostic(
                 "error",
@@ -2042,6 +2727,30 @@ if (!hasSingleInstanceLock) {
                 "journal-startup-recovery-failed",
                 { error },
             );
+        }
+        if (journalRecoverySucceeded && !startupPersistenceWasReset) {
+            try {
+                const deletedCount = await cleanupStaleClipboardImages(
+                    () => startupPersistenceWasReset,
+                );
+                if (deletedCount > 0) {
+                    reportDiagnostic(
+                        "info",
+                        "clipboard",
+                        "image-cache-cleaned",
+                        { deletedCount },
+                    );
+                }
+            } catch (error) {
+                // Fail closed: if the journal cannot be read, no cached source
+                // image is removed and interrupted uploads remain recoverable.
+                reportDiagnostic(
+                    "warn",
+                    "clipboard",
+                    "image-cache-cleanup-failed",
+                    { error },
+                );
+            }
         }
         createWindow();
 

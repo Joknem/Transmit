@@ -45,6 +45,24 @@ describe("classifyTransferError", () => {
         });
     });
 
+    it("keeps an encrypted private key recoverable after session unlock", () => {
+        const classified = classifyTransferError(
+            codedError(
+                "PRIVATE_KEY_PASSPHRASE_REQUIRED",
+                "private key passphrase required",
+            ),
+            { phase: "connect", resource: "identity" },
+        );
+
+        expect(classified).toMatchObject({
+            code: "PRIVATE_KEY_PASSPHRASE_REQUIRED",
+            category: "configuration",
+            phase: "connect",
+            retryable: true,
+            message: "私钥已加密，请解锁本次会话后继续",
+        });
+    });
+
     it.each([
         [codedError("ENOTFOUND", "getaddrinfo ENOTFOUND macbook"), "DNS_LOOKUP_FAILED", false],
         [codedError("EAI_AGAIN"), "DNS_LOOKUP_FAILED", true],

@@ -174,9 +174,9 @@ export async function readUserSshTargets(): Promise<SshConfigTarget[]> {
         const content = await fs.readFile(getUserSshConfigPath(), "utf-8");
         return parseSshConfig(content);
     } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            console.warn("[ssh-config] 读取 SSH 配置失败", error);
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            return [];
         }
-        return [];
+        throw error;
     }
 }

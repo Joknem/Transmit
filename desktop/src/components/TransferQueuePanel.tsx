@@ -220,7 +220,10 @@ export function TransferQueuePanel({
             {!isExpanded && !featuredEntry && (
                 <div className="queue-collapsed-empty">
                     <JustawayAccent compact />
-                    <span>今天还没有新的传输委托</span>
+                    <span className="queue-collapsed-empty-copy">
+                        <strong>今天还没有新的传输委托</strong>
+                        <small>添加文件后，点击上方设备即可开始</small>
+                    </span>
                 </div>
             )}
 

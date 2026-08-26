@@ -3,21 +3,29 @@ import { sanitizeDiagnosticData } from "../electron/diagnostic-log";
 
 describe("diagnostic log sanitization", () => {
     it("redacts credentials and keeps useful non-sensitive fields", () => {
-        expect(
-            sanitizeDiagnosticData({
+        const sanitized = sanitizeDiagnosticData({
                 targetId: "macbook",
                 password: "secret-password",
                 privateKey: "private-key-content",
                 accessToken: "token-value",
+                request: {
+                    identityFile: "~/.ssh/id_ed25519",
+                    passphrase: "nested-passphrase",
+                },
                 errorCode: "AUTH_FAILED",
-            }),
-        ).toEqual({
+            });
+        expect(sanitized).toEqual({
             targetId: "macbook",
             password: "[redacted]",
             privateKey: "[redacted]",
             accessToken: "[redacted]",
+            request: {
+                identityFile: "…/id_ed25519",
+                passphrase: "[redacted]",
+            },
             errorCode: "AUTH_FAILED",
         });
+        expect(JSON.stringify(sanitized)).not.toContain("nested-passphrase");
     });
 
     it("reduces paths to their basename", () => {

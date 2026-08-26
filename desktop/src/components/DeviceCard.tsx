@@ -113,11 +113,8 @@ export function DeviceCard({
                 onDragLeave();
             }}
         >
-            <span className={`device-source ${device.source}`}>
-                {device.source === "ssh-import" ? "SSH 导入" : "手动"}
-            </span>
-            <span className={`device-icon ${device.accent}`}>
-                <Icon size={33} strokeWidth={1.8} />
+            <span className="device-icon blue">
+                <Icon size={30} strokeWidth={1.8} />
             </span>
             <strong>{device.name}</strong>
             <small>

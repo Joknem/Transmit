@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import ssh2 from "ssh2";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const remoteState = vi.hoisted(() => ({
@@ -11,9 +12,17 @@ const remoteState = vi.hoisted(() => ({
         flags?: string;
         start?: number;
     }>,
+    activeWriteStreams: 0,
+    maxActiveWriteStreams: 0,
+    writeDelayMs: 0,
+    mkdirCalls: new Map<string, number>(),
+    mkdirErrorAfterCreatePath: undefined as string | undefined,
     nextWriteErrorCode: undefined as string | undefined,
     nextUnlinkErrorCode: undefined as string | number | undefined,
     connectCount: 0,
+    clients: [] as Array<{
+        emit: (event: string, ...args: unknown[]) => boolean;
+    }>,
     holdConnections: false,
     connectErrorMessage: undefined as string | undefined,
     finalBeforeRename: undefined as
@@ -23,6 +32,7 @@ const remoteState = vi.hoisted(() => ({
 }));
 
 vi.mock("ssh2", async () => {
+    const actual = await vi.importActual<typeof import("ssh2")>("ssh2");
     const { EventEmitter } = await import("node:events");
     const { Readable, Writable } = await import("node:stream");
     const missingError = () =>
@@ -63,7 +73,20 @@ vi.mock("ssh2", async () => {
             _options: unknown,
             callback: Function,
         ) => {
+            remoteState.mkdirCalls.set(
+                remotePath,
+                (remoteState.mkdirCalls.get(remotePath) ?? 0) + 1,
+            );
             remoteState.directories.add(remotePath);
+            if (remoteState.mkdirErrorAfterCreatePath === remotePath) {
+                remoteState.mkdirErrorAfterCreatePath = undefined;
+                callback(
+                    Object.assign(new Error("File already exists"), {
+                        code: "EEXIST",
+                    }),
+                );
+                return;
+            }
             callback(undefined);
         },
         unlink: (remotePath: string, callback: Function) => {
@@ -133,7 +156,12 @@ vi.mock("ssh2", async () => {
                     : Buffer.from(remoteState.files.get(remotePath) ?? []);
             let position = options.start ?? 0;
             remoteState.files.set(remotePath, output);
-            return new Writable({
+            remoteState.activeWriteStreams += 1;
+            remoteState.maxActiveWriteStreams = Math.max(
+                remoteState.maxActiveWriteStreams,
+                remoteState.activeWriteStreams,
+            );
+            const stream = new Writable({
                 write(chunk: Buffer, _encoding, callback) {
                     const requiredLength = position + chunk.length;
                     if (requiredLength > output.length) {
@@ -153,13 +181,26 @@ vi.mock("ssh2", async () => {
                         }));
                         return;
                     }
-                    callback();
+                    if (remoteState.writeDelayMs > 0) {
+                        setTimeout(callback, remoteState.writeDelayMs);
+                    } else {
+                        callback();
+                    }
                 },
                 final(callback) {
                     remoteState.files.set(remotePath, output);
                     callback();
                 },
             });
+            let streamClosed = false;
+            stream.once("close", () => {
+                if (streamClosed) {
+                    return;
+                }
+                streamClosed = true;
+                remoteState.activeWriteStreams -= 1;
+            });
+            return stream;
         },
     };
 
@@ -168,6 +209,7 @@ vi.mock("ssh2", async () => {
 
         connect() {
             remoteState.connectCount += 1;
+            remoteState.clients.push(this);
             const connectErrorMessage = remoteState.connectErrorMessage;
             if (connectErrorMessage) {
                 queueMicrotask(() =>
@@ -200,8 +242,9 @@ vi.mock("ssh2", async () => {
     }
 
     return {
+        ...actual,
         Client,
-        default: { Client, utils: {} },
+        default: { ...actual.default, Client },
     };
 });
 
@@ -210,6 +253,7 @@ import {
     interruptActiveTransfers,
     isTransferActive,
     pauseTransfer,
+    prepareRemoteUploadDestination,
     resumeTransfer,
     downloadFilesWithSftp,
     sendFilesWithSftp,
@@ -218,17 +262,25 @@ import {
 import type { TransferProgressEvent } from "../electron/ipc";
 
 let temporaryDirectory = "";
+const originalSshAuthSock = process.env.SSH_AUTH_SOCK;
 
 beforeEach(async () => {
+    delete process.env.SSH_AUTH_SOCK;
     temporaryDirectory = await fs.mkdtemp(
         path.join(os.tmpdir(), "transmit-resume-"),
     );
     remoteState.directories.clear();
     remoteState.files.clear();
     remoteState.writeOptions.length = 0;
+    remoteState.activeWriteStreams = 0;
+    remoteState.maxActiveWriteStreams = 0;
+    remoteState.writeDelayMs = 0;
+    remoteState.mkdirCalls.clear();
+    remoteState.mkdirErrorAfterCreatePath = undefined;
     remoteState.nextWriteErrorCode = undefined;
     remoteState.nextUnlinkErrorCode = undefined;
     remoteState.connectCount = 0;
+    remoteState.clients.length = 0;
     remoteState.holdConnections = false;
     remoteState.connectErrorMessage = undefined;
     remoteState.finalBeforeRename = undefined;
@@ -239,6 +291,11 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+    if (originalSshAuthSock === undefined) {
+        delete process.env.SSH_AUTH_SOCK;
+    } else {
+        process.env.SSH_AUTH_SOCK = originalSshAuthSock;
+    }
     await fs.rm(temporaryDirectory, { recursive: true, force: true });
 });
 
@@ -1369,5 +1426,522 @@ describe("transfer resume", () => {
         await expect(
             fs.access(path.join(temporaryDirectory, "project (1)")),
         ).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("runs at most two files in one batch and ensures a shared directory once", async () => {
+        remoteState.writeDelayMs = 25;
+        const files = await Promise.all(
+            Array.from({ length: 5 }, async (_, index) => {
+                const name = `file-${index}.txt`;
+                const sourcePath = path.join(temporaryDirectory, name);
+                const contents = Buffer.from(`contents-${index}`);
+                await fs.writeFile(sourcePath, contents);
+                const attributes = await fs.stat(sourcePath);
+                return {
+                    id: `batch-limit-${index}`,
+                    name,
+                    path: sourcePath,
+                    relativePath: `shared/${name}`,
+                    size: contents.length,
+                    modifiedAt: attributes.mtime.toISOString(),
+                };
+            }),
+        );
+
+        const response = await sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                dest: "~/inbox",
+                files,
+            },
+            () => undefined,
+        );
+
+        expect(response.ok).toBe(true);
+        expect(remoteState.maxActiveWriteStreams).toBe(2);
+        expect(remoteState.mkdirCalls.get("/home/test/inbox/shared")).toBe(1);
+    });
+
+    it("limits active streams across batches to four", async () => {
+        remoteState.writeDelayMs = 25;
+        const makeFiles = async (prefix: string) =>
+            Promise.all(
+                Array.from({ length: 3 }, async (_, index) => {
+                    const name = `${prefix}-${index}.txt`;
+                    const sourcePath = path.join(temporaryDirectory, name);
+                    const contents = Buffer.from(`${prefix}-${index}`);
+                    await fs.writeFile(sourcePath, contents);
+                    const attributes = await fs.stat(sourcePath);
+                    return {
+                        id: `${prefix}-task-${index}`,
+                        name,
+                        path: sourcePath,
+                        size: contents.length,
+                        modifiedAt: attributes.mtime.toISOString(),
+                    };
+                }),
+            );
+        const [firstFiles, secondFiles] = await Promise.all([
+            makeFiles("first"),
+            makeFiles("second"),
+        ]);
+
+        const responses = await Promise.all([
+            sendFilesWithSftp(
+                {
+                    targetId: "first-target",
+                    targetName: "First",
+                    host: "127.0.0.1",
+                    dest: "~/inbox",
+                    files: firstFiles,
+                },
+                () => undefined,
+            ),
+            sendFilesWithSftp(
+                {
+                    targetId: "second-target",
+                    targetName: "Second",
+                    host: "127.0.0.1",
+                    dest: "~/inbox",
+                    files: secondFiles,
+                },
+                () => undefined,
+            ),
+        ]);
+
+        expect(responses.every((response) => response.ok)).toBe(true);
+        expect(remoteState.maxActiveWriteStreams).toBe(4);
+    });
+
+    it("releases no slot for a paused waiter until it is resumed", async () => {
+        remoteState.writeDelayMs = 40;
+        const files = await Promise.all(
+            Array.from({ length: 3 }, async (_, index) => {
+                const name = `paused-${index}.txt`;
+                const sourcePath = path.join(temporaryDirectory, name);
+                const contents = Buffer.from(`paused-${index}`);
+                await fs.writeFile(sourcePath, contents);
+                const attributes = await fs.stat(sourcePath);
+                return {
+                    id: `paused-task-${index}`,
+                    name,
+                    path: sourcePath,
+                    size: contents.length,
+                    modifiedAt: attributes.mtime.toISOString(),
+                };
+            }),
+        );
+        const running = new Set<string>();
+        let pauseResult: ReturnType<typeof pauseTransfer> | undefined;
+
+        const transfer = sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                dest: "~/inbox",
+                files,
+            },
+            (update) => {
+                if (update.status === "running") {
+                    running.add(update.id);
+                }
+                if (running.size === 2 && !pauseResult) {
+                    pauseResult = pauseTransfer("paused-task-2");
+                }
+            },
+        );
+
+        await vi.waitFor(() => expect(pauseResult).toEqual({ ok: true }));
+        await vi.waitFor(() =>
+            expect(remoteState.activeWriteStreams).toBe(0),
+        );
+        expect(
+            remoteState.writeOptions.some((item) =>
+                item.path.includes("paused-2.txt"),
+            ),
+        ).toBe(false);
+        expect(remoteState.maxActiveWriteStreams).toBe(2);
+
+        expect(resumeTransfer("paused-task-2")).toEqual({ ok: true });
+        const response = await transfer;
+        expect(response.ok).toBe(true);
+        expect(
+            remoteState.writeOptions.some((item) =>
+                item.path.includes("paused-2.txt"),
+            ),
+        ).toBe(true);
+    });
+
+    it("reserves same-name destinations and keeps failures in request order", async () => {
+        const firstPath = path.join(temporaryDirectory, "source-a.txt");
+        const secondPath = path.join(temporaryDirectory, "source-b.txt");
+        await fs.writeFile(firstPath, "first");
+        await fs.writeFile(secondPath, "second");
+        const [firstStat, secondStat] = await Promise.all([
+            fs.stat(firstPath),
+            fs.stat(secondPath),
+        ]);
+
+        const sameNameResponse = await sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                dest: "~/inbox",
+                files: [
+                    {
+                        id: "same-name-a",
+                        name: "same.txt",
+                        path: firstPath,
+                        size: firstStat.size,
+                        modifiedAt: firstStat.mtime.toISOString(),
+                    },
+                    {
+                        id: "same-name-b",
+                        name: "same.txt",
+                        path: secondPath,
+                        size: secondStat.size,
+                        modifiedAt: secondStat.mtime.toISOString(),
+                    },
+                ],
+            },
+            () => undefined,
+        );
+
+        expect(sameNameResponse.ok).toBe(true);
+        expect(remoteState.files.has("/home/test/inbox/same.txt")).toBe(true);
+        expect(remoteState.files.has("/home/test/inbox/same (1).txt")).toBe(
+            true,
+        );
+
+        const validPath = path.join(temporaryDirectory, "valid.txt");
+        await fs.writeFile(validPath, "valid");
+        const validStat = await fs.stat(validPath);
+        const failureResponse = await sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                dest: "~/inbox",
+                files: [
+                    {
+                        id: "missing-a",
+                        name: "missing-a.txt",
+                        path: path.join(temporaryDirectory, "missing-a.txt"),
+                        size: 1,
+                    },
+                    {
+                        id: "valid-between",
+                        name: "valid.txt",
+                        path: validPath,
+                        size: validStat.size,
+                        modifiedAt: validStat.mtime.toISOString(),
+                    },
+                    {
+                        id: "missing-b",
+                        name: "missing-b.txt",
+                        path: path.join(temporaryDirectory, "missing-b.txt"),
+                        size: 1,
+                    },
+                ],
+            },
+            () => undefined,
+        );
+
+        expect(failureResponse.ok).toBe(false);
+        expect(failureResponse.taskIds).toEqual([
+            "missing-a",
+            "valid-between",
+            "missing-b",
+        ]);
+        expect(failureResponse.message).toBe(
+            "传输失败：missing-a.txt、missing-b.txt",
+        );
+        expect(remoteState.files.get("/home/test/inbox/valid.txt")).toEqual(
+            Buffer.from("valid"),
+        );
+    });
+
+    it("reserves same-name local destinations for concurrent downloads", async () => {
+        const firstRemotePath = "/home/test/first/shared.txt";
+        const secondRemotePath = "/home/test/second/shared.txt";
+        remoteState.files.set(firstRemotePath, Buffer.from("first"));
+        remoteState.files.set(secondRemotePath, Buffer.from("other"));
+        const modifiedAt = new Date(remoteState.mtime * 1000).toISOString();
+
+        const response = await downloadFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                localDirectory: temporaryDirectory,
+                files: [
+                    {
+                        id: "download-same-a",
+                        name: "shared.txt",
+                        path: firstRemotePath,
+                        size: 5,
+                        modifiedAt,
+                    },
+                    {
+                        id: "download-same-b",
+                        name: "shared.txt",
+                        path: secondRemotePath,
+                        size: 5,
+                        modifiedAt,
+                    },
+                ],
+            },
+            () => undefined,
+        );
+
+        expect(response.ok).toBe(true);
+        const downloaded = await Promise.all([
+            fs.readFile(path.join(temporaryDirectory, "shared.txt"), "utf-8"),
+            fs.readFile(
+                path.join(temporaryDirectory, "shared (1).txt"),
+                "utf-8",
+            ),
+        ]);
+        expect(new Set(downloaded)).toEqual(new Set(["first", "other"]));
+    });
+
+    it("rejects duplicate recovered paths without deleting the first task's data", async () => {
+        const firstPath = path.join(temporaryDirectory, "recovered-a.txt");
+        const secondPath = path.join(temporaryDirectory, "recovered-b.txt");
+        await fs.writeFile(firstPath, "first");
+        await fs.writeFile(secondPath, "other");
+        const [firstStat, secondStat] = await Promise.all([
+            fs.stat(firstPath),
+            fs.stat(secondPath),
+        ]);
+        const finalPath = "/home/test/inbox/recovered.txt";
+        const temporaryPath =
+            "/home/test/inbox/.recovered.txt.transmit-recovered-a.part";
+        const cleanupResults: Array<{ taskId: string; completed: boolean }> = [];
+
+        const response = await sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                dest: "~/inbox",
+                files: [
+                    {
+                        id: "recovered-a",
+                        name: "recovered.txt",
+                        path: firstPath,
+                        size: firstStat.size,
+                        modifiedAt: firstStat.mtime.toISOString(),
+                    },
+                    {
+                        id: "recovered-b",
+                        name: "recovered.txt",
+                        path: secondPath,
+                        size: secondStat.size,
+                        modifiedAt: secondStat.mtime.toISOString(),
+                    },
+                ],
+            },
+            () => undefined,
+            {
+                checkpoints: [
+                    {
+                        taskId: "recovered-a",
+                        direction: "send",
+                        finalPath,
+                        temporaryPath,
+                        transferredBytes: 0,
+                        totalBytes: firstStat.size,
+                        sourceSize: firstStat.size,
+                        sourceModifiedAt: firstStat.mtime.toISOString(),
+                    },
+                    {
+                        taskId: "recovered-b",
+                        direction: "send",
+                        finalPath,
+                        temporaryPath,
+                        transferredBytes: 0,
+                        totalBytes: secondStat.size,
+                        sourceSize: secondStat.size,
+                        sourceModifiedAt: secondStat.mtime.toISOString(),
+                    },
+                ],
+                onCleanup: (result) => cleanupResults.push(result),
+            },
+        );
+
+        expect(response.ok).toBe(false);
+        expect(response.message).toBe("传输失败：recovered.txt");
+        expect(remoteState.files.get(finalPath)).toEqual(Buffer.from("first"));
+        expect(cleanupResults).toEqual(
+            expect.arrayContaining([
+                { taskId: "recovered-a", completed: true },
+                { taskId: "recovered-b", completed: false },
+            ]),
+        );
+    });
+
+    it("interrupts the whole batch when its shared SSH connection closes", async () => {
+        remoteState.writeDelayMs = 100;
+        const files = await Promise.all(
+            Array.from({ length: 5 }, async (_, index) => {
+                const name = `closed-${index}.txt`;
+                const sourcePath = path.join(temporaryDirectory, name);
+                const contents = Buffer.from(`closed-${index}`);
+                await fs.writeFile(sourcePath, contents);
+                const attributes = await fs.stat(sourcePath);
+                return {
+                    id: `closed-task-${index}`,
+                    name,
+                    path: sourcePath,
+                    size: contents.length,
+                    modifiedAt: attributes.mtime.toISOString(),
+                };
+            }),
+        );
+        const running = new Set<string>();
+        let connectionClosed = false;
+
+        const response = await sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                dest: "~/inbox",
+                files,
+            },
+            (update) => {
+                if (update.status === "running") {
+                    running.add(update.id);
+                }
+                if (running.size === 2 && !connectionClosed) {
+                    connectionClosed = true;
+                    remoteState.clients[0]?.emit("close");
+                }
+            },
+        );
+
+        expect(response.ok).toBe(false);
+        expect(response.message).toBe(
+            `传输已中断，可继续：${files.map((file) => file.name).join("、")}`,
+        );
+        expect(remoteState.writeOptions).toHaveLength(2);
+        expect(remoteState.maxActiveWriteStreams).toBe(2);
+    });
+
+    it("checks and creates remote upload destinations without changing them during inspection", async () => {
+        const missing = await prepareRemoteUploadDestination({
+            host: "127.0.0.1",
+            destination: "~/new/nested",
+        });
+        expect(missing).toEqual({
+            ok: true,
+            state: "missing",
+            resolvedPath: "/home/test/new/nested",
+        });
+        expect(remoteState.mkdirCalls.size).toBe(0);
+
+        remoteState.mkdirErrorAfterCreatePath = "/home/test/new";
+        const created = await prepareRemoteUploadDestination({
+            host: "127.0.0.1",
+            destination: "~/new/nested",
+            createIfMissing: true,
+        });
+        expect(created).toEqual({
+            ok: true,
+            state: "created",
+            resolvedPath: "/home/test/new/nested",
+        });
+        expect(remoteState.directories.has("/home/test/new/nested")).toBe(true);
+
+        const home = await prepareRemoteUploadDestination({
+            host: "127.0.0.1",
+            destination: "",
+        });
+        expect(home).toEqual({
+            ok: true,
+            state: "exists",
+            resolvedPath: "/home/test",
+        });
+    });
+
+    it("rejects a remote destination that is an ordinary file", async () => {
+        remoteState.files.set("/home/test/occupied", Buffer.from("file"));
+
+        const response = await prepareRemoteUploadDestination({
+            host: "127.0.0.1",
+            destination: "~/occupied",
+            createIfMissing: true,
+        });
+
+        expect(response).toEqual({
+            ok: false,
+            state: "not-directory",
+            resolvedPath: "/home/test/occupied",
+            errorCode: "INVALID_PATH",
+            message: "远端目标路径已存在，但不是目录",
+        });
+
+        remoteState.files.set("/home/test/parent-file", Buffer.from("file"));
+        const nestedResponse = await prepareRemoteUploadDestination({
+            host: "127.0.0.1",
+            destination: "~/parent-file/child",
+            createIfMissing: true,
+        });
+        expect(nestedResponse).toMatchObject({
+            ok: false,
+            state: "not-directory",
+            resolvedPath: "/home/test/parent-file/child",
+            errorCode: "INVALID_PATH",
+        });
+    });
+
+    it("prefers a deferred passphrase error after the SSH agent fails", async () => {
+        const encryptedIdentity = ssh2.utils.generateKeyPairSync("ed25519", {
+            passphrase: "locked-for-test",
+            cipher: "aes256-cbc",
+            rounds: 4,
+            comment: "transfer-deferred-passphrase",
+        });
+        const identityPath = path.join(temporaryDirectory, "locked-identity");
+        await fs.writeFile(identityPath, encryptedIdentity.private);
+        const sourcePath = path.join(temporaryDirectory, "deferred.txt");
+        await fs.writeFile(sourcePath, "deferred");
+        const sourceStat = await fs.stat(sourcePath);
+        process.env.SSH_AUTH_SOCK = "test-agent";
+        remoteState.connectErrorMessage =
+            "All configured authentication methods failed";
+        const updates: TransferProgressEvent[] = [];
+
+        const response = await sendFilesWithSftp(
+            {
+                targetId: "macbook",
+                targetName: "Macbook",
+                host: "127.0.0.1",
+                identityFile: identityPath,
+                dest: "~/inbox",
+                files: [
+                    {
+                        id: "deferred-passphrase-task",
+                        name: "deferred.txt",
+                        path: sourcePath,
+                        size: sourceStat.size,
+                        modifiedAt: sourceStat.mtime.toISOString(),
+                    },
+                ],
+            },
+            (update) => updates.push(update),
+        );
+
+        expect(response.ok).toBe(false);
+        expect(updates.at(-1)).toMatchObject({
+            status: "interrupted",
+            errorCode: "PRIVATE_KEY_PASSPHRASE_REQUIRED",
+            retryable: true,
+        });
     });
 });

@@ -16,6 +16,7 @@ export type TransferErrorCode =
     | "CONNECTION_TIMEOUT"
     | "CONNECTION_LOST"
     | "PRIVATE_KEY_UNREADABLE"
+    | "PRIVATE_KEY_PASSPHRASE_REQUIRED"
     | "DESTINATION_NOT_FOUND"
     | "LOCAL_PERMISSION_DENIED"
     | "REMOTE_PERMISSION_DENIED"
@@ -47,6 +48,16 @@ export type PickedFilePayload = {
     folderName?: string;
     modifiedAt?: string;
 };
+
+export type FilePickerLocation = "desktop" | "documents" | "pictures";
+
+export type PickFilesRequest = {
+    location?: FilePickerLocation;
+};
+
+export type CaptureClipboardImageResponse =
+    | { ok: true; file: PickedFilePayload }
+    | { ok: false; message: string };
 
 export type InspectDroppedPathsRequest = {
     paths: string[];
@@ -88,6 +99,8 @@ export type SendFilesRequest = {
 export type SendFilesResponse = {
     ok: boolean;
     taskIds: string[];
+    errorCode?: TransferErrorCode;
+    identityFile?: string;
     message?: string;
 };
 
@@ -125,6 +138,8 @@ export type BrowseRemoteDirectoryResponse = {
     currentPath?: string;
     parentPath?: string;
     entries: RemoteDirectoryEntry[];
+    errorCode?: TransferErrorCode;
+    identityFile?: string;
     message?: string;
 };
 
@@ -152,6 +167,8 @@ export type PrepareRemoteDownloadResponse = {
     directories: DownloadDirectoryPayload[];
     folders: RemoteDownloadFolderSummary[];
     skippedCount: number;
+    errorCode?: TransferErrorCode;
+    identityFile?: string;
     message?: string;
 };
 
@@ -190,6 +207,8 @@ export type TransferControlRequest =
 
 export type TransferControlResponse = {
     ok: boolean;
+    errorCode?: TransferErrorCode;
+    identityFile?: string;
     message?: string;
 };
 
@@ -207,6 +226,7 @@ export type RecoverableTransferItem = {
     targetId: string;
     targetName: string;
     targetHost: string;
+    identityFile?: string;
     destination?: string;
     folderGroupId?: string;
     folderName?: string;
@@ -310,11 +330,31 @@ export type SshIdentitySummary = {
     label: string;
 };
 
-export type PickSshIdentityResponse = {
+export type SshIdentityAccessStatus =
+    | "ready"
+    | "passphrase-required"
+    | "error";
+
+export type SshIdentityAccessResponse = {
     ok: boolean;
+    status: SshIdentityAccessStatus;
+    identityFile?: string;
     identity?: SshIdentitySummary;
     message?: string;
 };
+
+export type PickSshIdentityResponse = SshIdentityAccessResponse;
+
+export type GetSshIdentityStatusRequest = {
+    identityFile?: string;
+};
+
+export type UnlockSshIdentityRequest = {
+    identityFile: string;
+    passphrase: string;
+};
+
+export type UnlockSshIdentityResponse = SshIdentityAccessResponse;
 
 export type SshAuthenticationRequest = {
     host: string;
@@ -328,6 +368,7 @@ export type SshAuthenticationStatus =
     | "connected"
     | "host-untrusted"
     | "host-mismatch"
+    | "passphrase-required"
     | "authentication-failed"
     | "error";
 
@@ -335,10 +376,25 @@ export type SshAuthenticationResponse = {
     ok: boolean;
     status: SshAuthenticationStatus;
     hostKeyFingerprint?: string;
+    identityFile?: string;
     identity?: SshIdentitySummary;
     message?: string;
 };
 
 export type AuthorizeSshKeyRequest = SshAuthenticationRequest & {
     password: string;
+};
+
+export type PrepareRemoteDestinationRequest = SshAuthenticationRequest & {
+    destination?: string;
+    createIfMissing?: boolean;
+};
+
+export type PrepareRemoteDestinationResponse = {
+    ok: boolean;
+    state?: "exists" | "missing" | "created" | "not-directory";
+    resolvedPath?: string;
+    errorCode?: TransferErrorCode;
+    identityFile?: string;
+    message?: string;
 };
