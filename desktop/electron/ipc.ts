@@ -1,3 +1,28 @@
+export type PeerSettings = {
+    peerId: string;
+    serverId: string;
+    side: "A" | "B";
+    inbox: string;
+};
+
+export type PeerDeliveryStatus = {
+    key: string;
+    title: string;
+    state: "ready" | "received" | "held";
+    outgoing: boolean;
+};
+
+export type PeerSyncResult = {
+    deliveries: PeerDeliveryStatus[];
+    message?: string;
+};
+
+export type PeerRoute = {
+    endpointId: string;
+    host: string;
+    viaRelay: boolean;
+};
+
 export type TransferStatus =
     | "waiting"
     | "running"

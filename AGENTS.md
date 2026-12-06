@@ -2,16 +2,17 @@
 
 ## Project Structure & Module Organization
 
-This repository currently contains an Electron + React + TypeScript desktop prototype.
+Transmit is a personal SSH/SFTP file transfer application for Windows and macOS, built with Electron, React, and TypeScript. It supports device management, on-demand OpenSSH config import, uploads, remote browsing, and file and folder downloads.
 
 - `desktop/` contains the Electron main process, preload bridge, and React UI.
-- `desktop/electron/main.ts` creates the desktop window and owns local system access.
+- `desktop/electron/main.ts` manages the application lifecycle and registers IPC handlers.
 - `desktop/electron/preload.ts` exposes safe APIs to the renderer through `contextBridge`.
-- `desktop/src/` contains the React renderer code.
+- `desktop/electron/ipc.ts` defines the request, response, and event types shared across the bridge.
+- `desktop/electron/transfer.ts` implements transfers with `ssh2`. The scheduler limits concurrent files, and the transfer journal stores checkpoints for recovery.
+- `desktop/electron/peer-service.ts` coordinates paired-computer sends and checks the SFTP relay inbox. Relay deliveries use the transfer journal until publication or acknowledgement completes.
+- `desktop/src/App.tsx` coordinates the send, receive, and history views. Their components live in `desktop/src/components/`.
+- `desktop/tests/` contains Vitest tests for SSH authentication, transfer recovery, scheduling, persistence, and renderer logic.
 - `docs/` contains project notes and learning records.
-- `tests/` is currently reserved for future tests.
-
-The previous Python core and legacy PySide GUI have been removed. Future backend or transfer logic will be added by the user.
 
 Keep local system access out of React components. UI code should call preload APIs, and preload should forward to Electron main via IPC.
 
@@ -24,7 +25,7 @@ cd desktop
 npm install
 ```
 
-Run the Electron prototype:
+Run the Electron application:
 
 ```bash
 cd desktop
@@ -38,11 +39,11 @@ cd desktop
 npm run dev:web
 ```
 
-Validate the Electron app:
+Run the Vitest suite, type checks, and production builds:
 
 ```bash
 cd desktop
-npm run build
+npm run verify
 ```
 
 ## Coding Style & Naming Conventions
@@ -54,16 +55,16 @@ Use 4-space indentation across source files. Keep component-specific types close
 For Electron APIs exposed to React:
 
 - Define a small business-level API in `preload.ts`.
-- Declare its TypeScript shape in `desktop/src/vite-env.d.ts`.
-- Handle local file access or process execution in `desktop/electron/main.ts`, not in React components.
+- Define shared payload types in `desktop/electron/ipc.ts` and declare the renderer API in `desktop/src/vite-env.d.ts`.
+- Validate renderer requests in the main process. Keep filesystem access, SSH credentials, and SFTP operations in `desktop/electron/`.
 
 ## Testing Guidelines
 
-For Electron changes, run:
+For Electron changes, run `npm run verify` from `desktop/`. To run the tests independently:
 
 ```bash
 cd desktop
-npm run build
+npm test
 ```
 
 When UI layout changes, run `npm run build` for automated verification. Do not invoke browser-control skills or browser automation for visual checks; this project does not provide that environment. Visual acceptance is handled by the user in the Electron window, unless the user explicitly asks for another verification method.
@@ -78,13 +79,16 @@ Pull requests should include a short description, commands run, screenshots for 
 
 Do not commit credentials, private SSH keys, local config files, build output, or temporary test files.
 
-The target configuration is stored under Electron's user data directory:
+Electron stores application data under `app.getPath("userData")`:
 
 ```text
-app.getPath("userData")/config.json
+config.json      Device configuration, including confirmed host fingerprints
+peer.json        Optional two-computer pairing and local inbox
+transfers.json   Unfinished transfers and their recovery checkpoints
+history.json     Transfer history
 ```
 
-The legacy `~/.config/transmit/config.json` path is read only for first-run migration.
+The legacy `~/.config/transmit/config.json` path is read only for first-run migration. Keep passwords, private key contents, and passphrases out of these files and diagnostic logs.
 
 ## Agent-Specific Instructions
 

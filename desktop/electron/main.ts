@@ -12,6 +12,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs/promises";
 import net from "node:net";
+import { registerPeerHandlers } from "./peer-service.js";
+import { finishRelayDelivery } from "./peer-relay.js";
+import { AsyncMutex } from "./transfer-scheduler.js";
 import os from "node:os";
 import {
     captureClipboardImage,
@@ -1322,6 +1325,26 @@ function isSettledTask(task: PersistedTransferTask) {
     );
 }
 
+const relayFinalization = new AsyncMutex();
+
+async function finalizeRelayBatch(id: string) {
+    return relayFinalization.runExclusive(async () => {
+        const batch = await getTransferJournalBatch(id);
+        if (!batch?.delivery || !batch.tasks.every((task) => isSettledTask(task) && task.historyRecordedAt && task.cleanupCompletedAt)) return;
+        await finishRelayDelivery(batch);
+        await removeTransferJournalBatchIfFinalized(id, true);
+    });
+}
+
+registerPeerHandlers({
+    stopping: () => isPreparingToExit,
+    probe: checkTcpConnection,
+    execute: executeJournalBatch,
+    finalize: finalizeRelayBatch,
+    track: trackActiveTransfer,
+    trackSsh: trackSshOperation,
+});
+
 async function executeJournalBatch(
     batch: TransferJournalBatch,
     selectedIds = new Set(batch.tasks.map((task) => task.id)),
@@ -1441,7 +1464,8 @@ async function executeJournalBatch(
         }
     }
     if (!finalizationFailed) {
-        await removeTransferJournalBatchIfFinalized(batch.id).catch((error) => {
+        const finalize = batch.delivery ? finalizeRelayBatch : removeTransferJournalBatchIfFinalized;
+        await finalize(batch.id).catch((error) => {
             finalizationFailed = true;
             reportDiagnostic("error", "persistence", "journal-finalize-failed", {
                 error,

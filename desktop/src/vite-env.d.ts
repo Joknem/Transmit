@@ -1,6 +1,9 @@
 /// <reference types="vite/client" />
 import type {
     AuthorizeSshKeyRequest,
+    PeerSettings,
+    PeerRoute,
+    PeerSyncResult,
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
     CaptureClipboardImageResponse,
@@ -46,6 +49,12 @@ declare global {
     interface Window {
         transmit?: {
             version: string;
+            peerSettings: () => Promise<PeerSettings | null>;
+            configurePeer: (settings: Omit<PeerSettings, "inbox"> | null) => Promise<PeerSettings | null>;
+            peerRoute: (id: string) => Promise<PeerRoute | null>;
+            relayFiles: (request: SendFilesRequest) => Promise<SendFilesResponse>;
+            syncPeer: (key?: string) => Promise<PeerSyncResult>;
+            onPeerIncoming: (callback: (request: DownloadFilesRequest) => void) => () => void;
             platform: string;
             listTargets: () => Promise<Device[]>;
             checkTargets: () => Promise<Device[]>;

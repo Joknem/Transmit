@@ -16,6 +16,7 @@ import {
 } from "./components/AppFeedback";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ReceivePanel } from "./components/ReceivePanel";
+import { PeerInbox, usePeerInbox } from "./components/PeerInbox";
 import { SendDashboardAside } from "./components/SendDashboardAside";
 import { Sidebar, type AppSection } from "./components/Sidebar";
 import { SshImportPanel } from "./components/SshImportPanel";
@@ -35,6 +36,7 @@ import type {
     FilePickerLocation,
     ListRecoverableTransfersResponse,
     RecoverableTransferItem,
+    PeerRoute,
     SendFilesRequest,
     TransferControlRequest,
     TransferHistoryItem,
@@ -252,6 +254,8 @@ function upsertTransfer(
 function App() {
     const [activeSection, setActiveSection] = useState<AppSection>("send");
     const [devices, setDevices] = useState<Device[]>([]);
+    const peerInbox = usePeerInbox();
+    useEffect(() => window.transmit?.onPeerIncoming(registerDownload), []);
     const [historyEntries, setHistoryEntries] = useState<
         TransferHistoryItem[]
     >([]);
@@ -1447,7 +1451,25 @@ function App() {
         setIsDraggingFiles(false);
         setDragOverDeviceId(null);
         setTransferQueueError(null);
-        if (!(await ensureDeviceIdentity(device))) {
+        let route: PeerRoute | null = null;
+        let endpoint = device;
+        try {
+            if (device.id === peerInbox.settings?.peerId) {
+                route = await window.transmit!.peerRoute(device.id);
+                if (!route) throw new Error("配对已变更，请刷新后重试");
+                const { endpointId } = route;
+                const configured = devices.find((item) => item.id === endpointId);
+                if (!configured?.hostKeyFingerprint) throw new Error("请先确认设备的 SSH 指纹");
+                endpoint = configured;
+            }
+        } catch (error) {
+            setTransferQueueError(error instanceof Error ? error.message : "无法选择传输路线");
+            setShowQueue(true);
+            pendingSendTargetsRef.current.delete(device.id);
+            return;
+        }
+        const targetName = route ? device.name + (route.viaRelay ? "（云端中转）" : "（局域网直传）") : device.name;
+        if (!(await ensureDeviceIdentity(endpoint))) {
             pendingSendTargetsRef.current.delete(device.id);
             return;
         }
@@ -1465,11 +1487,11 @@ function App() {
                 color: "blue",
                 transferredBytes: 0,
                 speedBytesPerSecond: 0,
-                targetId: device.id,
-                targetName: device.name,
-                targetHost: device.host,
-                targetDest: device.dest,
-                identityFile: device.identityFile,
+                targetId: endpoint.id,
+                targetName,
+                targetHost: route?.host ?? device.host,
+                targetDest: endpoint.dest,
+                identityFile: endpoint.identityFile,
                 direction: "send",
                 folderGroupId: file.folderGroupId,
                 folderName: file.folderName,
@@ -1486,8 +1508,8 @@ function App() {
         }));
         const sendFilesRequest: SendFilesRequest = {
             targetId: device.id,
-            targetName: device.name,
-            host: device.host,
+            targetName,
+            host: route?.host ?? device.host,
             port: device.port,
             username: device.username,
             identityFile: device.identityFile,
@@ -1506,13 +1528,14 @@ function App() {
                 modifiedAt: file.modifiedAt,
             })),
         };
-        void window.transmit
-            ?.sendFiles(sendFilesRequest)
+        const send = route?.viaRelay ? window.transmit?.relayFiles : window.transmit?.sendFiles;
+        void send?.(sendFilesRequest)
             .then((response) => {
                 setTransfersIdentityFile(
                     response.taskIds,
                     response.identityFile,
                 );
+                if (response.ok && route?.viaRelay) void peerInbox.refresh();
                 if (!response.ok) {
                     if (response.taskIds.length === 0) {
                         const rejectedIds = nextTransfers.map(
@@ -1549,16 +1572,7 @@ function App() {
         pendingSendTargetsRef.current.delete(device.id);
     }
 
-    async function handleDownloadFiles(request: DownloadFilesRequest) {
-        if (!window.transmit) {
-            return false;
-        }
-
-        setTransferQueueError(null);
-        const verifiedRequest: DownloadFilesRequest = {
-            ...request,
-            verification: verificationMode,
-        };
+    function registerDownload(verifiedRequest: DownloadFilesRequest) {
         const nextTransfers: TransferItemData[] = verifiedRequest.files.map((file) => ({
             id: file.id,
             fileName: file.relativePath ?? file.name,
@@ -1589,7 +1603,13 @@ function App() {
         setTransferQueue((currentQueue) => ({
             items: [...currentQueue.items, ...nextTransfers],
         }));
+    }
 
+    async function handleDownloadFiles(request: DownloadFilesRequest) {
+        if (!window.transmit) return false;
+        setTransferQueueError(null);
+        const verifiedRequest = { ...request, verification: verificationMode };
+        registerDownload(verifiedRequest);
         void window.transmit
             .downloadFiles(verifiedRequest)
             .then((response) => {
@@ -1600,7 +1620,7 @@ function App() {
                 if (!response.ok) {
                     if (response.taskIds.length === 0) {
                         removeTransfersLocally(
-                            nextTransfers.map((transfer) => transfer.id),
+                            verifiedRequest.files.map((file) => file.id),
                         );
                     }
                     setShowQueue(true);
@@ -1814,14 +1834,14 @@ function App() {
                                 </div>
                             )}
                             {devices.map((device) => {
-                                const isDeviceOnline = device.state === "在线";
+                                const canSend = device.state === "在线" || device.id === peerInbox.settings?.peerId;
                                 return (
                                     <DeviceCard
                                         key={device.id}
                                         device={device}
                                         canReceiveFiles={
                                             pickedFiles.length > 0 &&
-                                            isDeviceOnline
+                                            canSend
                                         }
                                         isDraggingFiles={isDraggingFiles}
                                         onOpenConfig={() => {
@@ -1839,7 +1859,7 @@ function App() {
                                         }
                                         isDimmed={
                                             isDraggingFiles &&
-                                            (!isDeviceOnline ||
+                                            (!canSend ||
                                                 (dragOverDeviceId !== null &&
                                                     dragOverDeviceId !==
                                                         device.id))
@@ -1901,6 +1921,7 @@ function App() {
 
                     {activeSection === "receive" && (
                         <section className="content-panel receive-panel">
+                            <PeerInbox model={peerInbox} devices={devices} ensureIdentity={ensureDeviceIdentity} />
                             <ReceivePanel
                                 devices={devices}
                                 isCheckingTargets={isCheckingTargets}

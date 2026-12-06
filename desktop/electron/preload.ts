@@ -49,6 +49,16 @@ import type {
 
 contextBridge.exposeInMainWorld("transmit", {
     version: "0.3.5",
+    peerSettings: () => ipcRenderer.invoke("peer:settings"),
+    configurePeer: (settings: Omit<import("./ipc.js").PeerSettings, "inbox"> | null) => ipcRenderer.invoke("peer:configure", settings),
+    peerRoute: (id: string) => ipcRenderer.invoke("peer:route", id),
+    relayFiles: (request: SendFilesRequest) => ipcRenderer.invoke("peer:send", request),
+    syncPeer: (key?: string) => ipcRenderer.invoke("peer:sync", key),
+    onPeerIncoming: (callback: (request: DownloadFilesRequest) => void) => {
+        const listener = (_event: IpcRendererEvent, request: DownloadFilesRequest) => callback(request);
+        ipcRenderer.on("peer:incoming", listener);
+        return () => { ipcRenderer.removeListener("peer:incoming", listener); };
+    },
     platform: process.platform,
     listTargets: () => ipcRenderer.invoke("targets:list"),
     checkTargets: () => ipcRenderer.invoke("targets:check"),

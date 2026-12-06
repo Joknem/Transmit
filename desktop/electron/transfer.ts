@@ -2414,6 +2414,23 @@ export function interruptActiveTransfers() {
     return interruptedIds;
 }
 
+export async function withRelaySftp<T>(
+    endpoint: SshConnectionRequest,
+    operation: (sftp: SFTPWrapper, home: string) => Promise<T>,
+): Promise<T> {
+    if (!endpoint.hostKeyFingerprint) {
+        throw new Error("请先在设备设置中确认 SSH 主机指纹");
+    }
+    const batch = createTransferBatch();
+    try {
+        const client = await connectSshWithFallback(await createConnectConfigs(endpoint), batch);
+        const sftp = await openSftp(client);
+        return await operation(sftp, await getRemoteHome(sftp));
+    } finally {
+        batch.client?.end();
+    }
+}
+
 export async function browseRemoteDirectory(
     request: BrowseRemoteDirectoryRequest,
 ): Promise<BrowseRemoteDirectoryResponse> {

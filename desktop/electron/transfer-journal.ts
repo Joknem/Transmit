@@ -1,5 +1,6 @@
 import { app } from "electron";
 import crypto from "node:crypto";
+import { isRelayDelivery, type RelayDelivery } from "./peer-protocol.js";
 import path from "node:path";
 import type {
     DownloadFilesRequest,
@@ -35,6 +36,7 @@ export type PersistedTransferTask = {
 };
 
 type TransferJournalBatchBase = {
+    delivery?: RelayDelivery;
     id: string;
     createdAt: string;
     startedAt: string;
@@ -129,6 +131,7 @@ const validErrorCodes = new Set<TransferErrorCode>([
 ]);
 const JOURNAL_KEYS = new Set(["version", "batches"]);
 const BATCH_KEYS = new Set([
+    "delivery",
     "id",
     "direction",
     "request",
@@ -416,6 +419,7 @@ function normalizeBatch(value: unknown): TransferJournalBatch | null {
     }
     if (
         !isNonEmptyString(value.id) ||
+        (value.delivery !== undefined && !isRelayDelivery(value.delivery)) ||
         (value.direction !== "send" && value.direction !== "receive") ||
         !isIsoTimestamp(value.createdAt) ||
         !isIsoTimestamp(value.startedAt) ||
@@ -467,6 +471,7 @@ function normalizeBatch(value: unknown): TransferJournalBatch | null {
 
     const base = {
         id: value.id,
+        ...(value.delivery ? { delivery: value.delivery } : {}),
         createdAt: value.createdAt,
         startedAt: value.startedAt,
         updatedAt: value.updatedAt,
@@ -567,14 +572,17 @@ function cloneBatch<T extends TransferJournalBatch>(batch: T): T {
 export async function createTransferJournalBatch(
     direction: "send",
     request: SendFilesRequest,
+    delivery?: RelayDelivery,
 ): Promise<SendTransferJournalBatch>;
 export async function createTransferJournalBatch(
     direction: "receive",
     request: DownloadFilesRequest,
+    delivery?: RelayDelivery,
 ): Promise<ReceiveTransferJournalBatch>;
 export function createTransferJournalBatch(
     direction: "send" | "receive",
     request: SendFilesRequest | DownloadFilesRequest,
+    delivery?: RelayDelivery,
 ) {
     return enqueueMutation(async () => {
         if (!Array.isArray(request.files) || request.files.length === 0) {
@@ -615,6 +623,7 @@ export function createTransferJournalBatch(
         const now = new Date().toISOString();
         const base = {
             id: crypto.randomUUID(),
+            ...(delivery ? { delivery } : {}),
             createdAt: now,
             startedAt: now,
             updatedAt: now,
@@ -969,7 +978,7 @@ function isFinalizedTask(task: PersistedTransferTask) {
     );
 }
 
-export function removeTransferJournalBatchIfFinalized(batchId: string) {
+export function removeTransferJournalBatchIfFinalized(batchId: string, deliveryFinalized = false) {
     return enqueueMutation(async () => {
         const journal = await readJournalNow();
         const batchIndex = journal.batches.findIndex(
@@ -977,6 +986,7 @@ export function removeTransferJournalBatchIfFinalized(batchId: string) {
         );
         if (
             batchIndex < 0 ||
+            (journal.batches[batchIndex].delivery && !deliveryFinalized) ||
             !journal.batches[batchIndex].tasks.every(isFinalizedTask)
         ) {
             return false;
@@ -991,7 +1001,7 @@ export function removeSettledTransferJournalBatches() {
     return enqueueMutation(async () => {
         const journal = await readJournalNow();
         const nextBatches = journal.batches.filter(
-            (batch) => !batch.tasks.every(isFinalizedTask),
+            (batch) => batch.delivery || !batch.tasks.every(isFinalizedTask),
         );
         if (nextBatches.length === journal.batches.length) {
             return 0;

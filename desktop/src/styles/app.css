@@ -268,6 +268,42 @@ button {
     gap: 18px;
 }
 
+.peer-inbox {
+    flex: 0 0 auto;
+    max-height: 40vh;
+    overflow: auto;
+    padding: 12px 16px;
+    border: 1px solid var(--paper-line, #d4ccbd);
+    border-radius: 8px;
+    background: var(--paper-raised, white);
+    font-size: 14px;
+}
+
+.peer-inbox summary { cursor: pointer; }
+.peer-inbox details { margin-top: 8px; }
+.peer-inbox p { margin: 8px 0; overflow-wrap: anywhere; }
+.peer-heading, .peer-fields, .peer-inbox li {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+}
+.peer-heading, .peer-inbox li { justify-content: space-between; }
+.peer-fields label { display: grid; gap: 4px; }
+.peer-inbox button, .peer-fields select {
+    padding: 4px 8px;
+    font: inherit;
+    color: inherit;
+    background: var(--paper-base, white);
+    border: 1px solid var(--paper-line-strong, #948c80);
+    border-radius: 4px;
+}
+.peer-inbox button { margin: 4px 6px 0 0; cursor: pointer; }
+.peer-inbox button:disabled { opacity: .55; }
+.peer-inbox ul { padding: 0; margin: 6px 0; }
+.peer-inbox li { padding: 4px 0; overflow-wrap: anywhere; }
+.peer-inbox [role="alert"] { color: var(--paper-danger, #b42318); }
+
 .receive-panel {
     overflow: hidden;
     padding-bottom: 10px;

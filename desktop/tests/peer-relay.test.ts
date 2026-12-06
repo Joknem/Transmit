@@ -1,0 +1,302 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import ssh2 from "ssh2";
+import { expect, it, vi } from "vitest";
+import type { NetworkInterfaceInfo } from "node:os";
+import {
+    createDeliveryKey,
+    isOnLocalNetwork,
+    isRelayDelivery,
+    parseDeliveryKey,
+} from "../electron/peer-protocol";
+
+const state = vi.hoisted(() => ({ data: "", handlers: new Map<string, Function>() }));
+vi.mock("electron", () => ({
+    app: { getPath: () => state.data },
+    BrowserWindow: { getAllWindows: () => [] },
+    ipcMain: {
+        handle: (channel: string, handler: Function) => state.handlers.set(channel, handler),
+    },
+}));
+
+import { writeDeviceConfig, type TargetConfigRecord } from "../electron/device-config";
+import { registerPeerHandlers } from "../electron/peer-service";
+import {
+    finishRelayDelivery,
+    inspectMailboxes,
+    savePeerSettings,
+} from "../electron/peer-relay";
+import { downloadFilesWithSftp, sendFilesWithSftp } from "../electron/transfer";
+import { fingerprintHostKey } from "../electron/ssh-auth";
+import {
+    getTransferJournalBatch,
+    listTransferJournalBatches,
+    removeTransferJournalBatchIfFinalized,
+    updateTransferJournalTask,
+} from "../electron/transfer-journal";
+
+it("matches addresses against active interface prefixes and rejects unsafe delivery names", () => {
+    const nic = {
+        family: "IPv4",
+        address: "192.168.4.18",
+        cidr: "192.168.4.18/24",
+        internal: false,
+    } as NetworkInterfaceInfo;
+    expect(isOnLocalNetwork("192.168.4.21", [nic])).toBe(true);
+    expect(isOnLocalNetwork("192.168.5.21", [nic])).toBe(false);
+    expect(isOnLocalNetwork("192.168.4.21", [{ ...nic, internal: true }])).toBe(false);
+    const key = createDeliveryKey("文档.txt", 2);
+    expect(parseDeliveryKey(key)?.title).toBe("文档.txt 等 2 个文件");
+    expect(isRelayDelivery({ key, mailbox: "/srv/.transmit-relay-v1/B" })).toBe(true);
+    expect(isRelayDelivery({ key, mailbox: "/srv/../.transmit-relay-v1/B" })).toBe(false);
+    expect(parseDeliveryKey(key + "/..")).toBeNull();
+});
+
+// Run the real OpenSSH SFTP subsystem over a loopback-only, ephemeral SSH
+// server. Machines without OpenSSH still run the protocol and journal tests.
+const subsystem = [
+    path.join(process.env.WINDIR || "C:/Windows", "System32/OpenSSH/sftp-server.exe"),
+    "/usr/lib/openssh/sftp-server",
+    "/usr/libexec/sftp-server",
+    "/usr/lib/ssh/sftp-server",
+].find(existsSync);
+
+it.skipIf(!subsystem)(
+    "delivers a folder offline, replays a lost receipt, and cleans up only the cloud payload",
+    async () => {
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), "transmit-relay-test-"));
+        state.data = path.join(root, "app");
+        const cloud = path.join(root, "cloud");
+        const inbox = path.join(root, "inbox");
+        const identityFile = path.join(root, "client-key");
+        const host = ssh2.utils.generateKeyPairSync("ed25519");
+        const keys = ssh2.utils.generateKeyPairSync("ed25519");
+        const userKey = ssh2.utils.parseKey(keys.private);
+        const hostKey = ssh2.utils.parseKey(host.private);
+        if (userKey instanceof Error || hostKey instanceof Error)
+            throw new Error("测试密钥无效");
+        const clients = new Set<ssh2.Connection>();
+        const subsystemExits: Promise<void>[] = [];
+        const server = new ssh2.Server({ hostKeys: [host.private] }, (client) => {
+            clients.add(client);
+            client.on("error", () => {}).on("close", () => clients.delete(client));
+            client
+                .on("authentication", (auth) => {
+                    if (
+                        auth.method === "publickey" &&
+                        auth.key.data.equals(userKey.getPublicSSH()) &&
+                        (!auth.signature || userKey.verify(auth.blob!, auth.signature) === true)
+                    )
+                        auth.accept();
+                    else auth.reject();
+                })
+                .on("ready", () =>
+                    client.on("session", (accept) => {
+                        accept().on("subsystem", (acceptSubsystem, reject, info) => {
+                            if (info.name !== "sftp") return reject();
+                            const channel = acceptSubsystem();
+                            const child = spawn(subsystem!, [], {
+                                cwd: cloud,
+                                windowsHide: true,
+                                stdio: ["pipe", "pipe", "ignore"],
+                            });
+                            subsystemExits.push(
+                                new Promise((resolve) => child.once("close", () => resolve())),
+                            );
+                            channel.pipe(child.stdin);
+                            child.stdout.pipe(channel);
+                            child.stdin.on("error", () => {});
+                            channel.on("close", () => child.kill());
+                        });
+                    }),
+                );
+        });
+        try {
+            await fs.mkdir(cloud);
+            await fs.mkdir(inbox);
+            await fs.writeFile(identityFile, keys.private, { mode: 0o600 });
+            await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const endpoint: TargetConfigRecord = {
+                id: "server",
+                name: "中转",
+                type: "pc",
+                source: "manual",
+                host: "127.0.0.1",
+                username: "tester",
+                port: server.address().port,
+                identityFile,
+                hostKeyFingerprint: fingerprintHostKey(hostKey.getPublicSSH()),
+            };
+            const peer = { ...endpoint, id: "peer", name: "电脑" };
+            await writeDeviceConfig({ version: 1, targets: [peer, endpoint] });
+            const settings = {
+                peerId: peer.id,
+                serverId: endpoint.id,
+                side: "A" as const,
+                inbox,
+            };
+            await savePeerSettings(settings);
+            let loseReceipt = true;
+            let cancelNextReceive = false;
+            let downloads = 0;
+            async function finalize(id: string) {
+                const batch = (await getTransferJournalBatch(id))!;
+                if (batch.direction === "receive" && loseReceipt) {
+                    loseReceipt = false;
+                    throw new Error("模拟回执前断线");
+                }
+                await finishRelayDelivery(batch);
+                // Replaying after a crash between the remote rename and journal removal is safe.
+                await finishRelayDelivery(batch);
+                await removeTransferJournalBatchIfFinalized(id, true);
+            }
+            const probe = vi.fn(async () => false);
+            registerPeerHandlers({
+                stopping: () => false,
+                probe,
+                track: (fn) => fn(),
+                trackSsh: (fn) => fn(),
+                finalize,
+                execute: async (batch) => {
+                    if (batch.direction === "receive") downloads++;
+                    if (batch.direction === "receive" && cancelNextReceive) {
+                        cancelNextReceive = false;
+                        const now = new Date().toISOString();
+                        for (const task of batch.tasks) {
+                            await updateTransferJournalTask(batch.id, task.id, {
+                                status: "canceled",
+                                historyRecordedAt: now,
+                                cleanupCompletedAt: now,
+                            });
+                        }
+                        await finalize(batch.id);
+                        return { ok: false, taskIds: [], message: "用户取消领取" };
+                    }
+                    const result =
+                        batch.direction === "send"
+                            ? await sendFilesWithSftp(batch.request, () => {})
+                            : await downloadFilesWithSftp(batch.request, () => {});
+                    expect(result.ok, result.message).toBe(true);
+                    for (const task of batch.tasks) {
+                        const now = new Date().toISOString();
+                        await updateTransferJournalTask(batch.id, task.id, {
+                            status: "complete",
+                            historyRecordedAt: now,
+                            cleanupCompletedAt: now,
+                            transferredBytes: task.totalBytes,
+                        });
+                    }
+                    expect(await removeTransferJournalBatchIfFinalized(batch.id)).toBe(false);
+                    await finalize(batch.id);
+                    return result;
+                },
+            });
+            const invoke = (name: string, arg?: unknown) =>
+                state.handlers.get(name)!(null, arg);
+            const interfaces = vi.spyOn(os, "networkInterfaces").mockReturnValue({
+                test: [
+                    {
+                        address: "127.0.0.1",
+                        internal: false,
+                        family: "IPv4",
+                        cidr: "127.0.0.1/8",
+                    } as NetworkInterfaceInfo,
+                ],
+            });
+            try {
+                probe.mockResolvedValueOnce(true);
+                expect(await invoke("peer:route", "peer")).toMatchObject({
+                    viaRelay: false,
+                    endpointId: "peer",
+                    host: "127.0.0.1",
+                });
+                expect(await invoke("peer:route", "peer")).toMatchObject({
+                    viaRelay: true,
+                    endpointId: "server",
+                });
+                await expect(
+                    inspectMailboxes({ ...endpoint, hostKeyFingerprint: "unexpected" }, "A"),
+                ).rejects.toThrow();
+            } finally {
+                interfaces.mockRestore();
+            }
+            const files = [];
+            for (const [name, content] of [
+                ["你好.txt", "远端收件"],
+                ["two.txt", "second"],
+            ]) {
+                const file = path.join(root, name);
+                await fs.writeFile(file, content);
+                files.push({
+                    id: name,
+                    name,
+                    path: file,
+                    size: Buffer.byteLength(content),
+                    relativePath: "资料/" + name,
+                });
+            }
+            const sent = await invoke("peer:send", {
+                targetId: peer.id,
+                targetName: peer.name,
+                host: peer.host,
+                files,
+            });
+            expect(sent.ok, sent.message).toBe(true);
+            expect((await inspectMailboxes(endpoint, "A")).deliveries).toMatchObject([
+                { state: "ready", outgoing: true },
+            ]);
+            await savePeerSettings({ ...settings, side: "B" });
+            expect((await invoke("peer:sync")).message).toContain("回执前断线");
+            expect(await listTransferJournalBatches()).toHaveLength(1);
+            await Promise.all([invoke("peer:sync"), invoke("peer:sync")]);
+            expect(downloads).toBe(1);
+            const [received] = await fs.readdir(inbox);
+            expect(
+                await fs.readFile(path.join(inbox, received, "资料", "你好.txt"), "utf8"),
+            ).toBe("远端收件");
+            const status = await inspectMailboxes(endpoint, "A");
+            expect(status.deliveries).toMatchObject([{ state: "received", outgoing: true }]);
+            const receipt = path.join(
+                cloud,
+                ".transmit-relay-v1",
+                "B",
+                status.deliveries[0].key + ".received",
+            );
+            expect(await fs.readdir(receipt)).toEqual([]);
+            expect(await listTransferJournalBatches()).toEqual([]);
+
+            // Send in the opposite direction. An explicit cancellation is held
+            // across polls and only retried after the user selects this delivery.
+            const reverse = await invoke("peer:send", {
+                targetId: peer.id,
+                targetName: peer.name,
+                host: peer.host,
+                files,
+            });
+            expect(reverse.ok, reverse.message).toBe(true);
+            await savePeerSettings(settings);
+            cancelNextReceive = true;
+            const canceled = await invoke("peer:sync");
+            const held = canceled.deliveries.find(
+                (item: { state: string }) => item.state === "held",
+            );
+            expect(held).toBeDefined();
+            await invoke("peer:sync");
+            expect(downloads).toBe(2);
+            const retried = await invoke("peer:sync", held.key);
+            expect(downloads).toBe(3);
+            expect(retried.deliveries).toContainEqual(
+                expect.objectContaining({ key: held.key, state: "received" }),
+            );
+        } finally {
+            for (const client of clients) client.end();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+            await Promise.all(subsystemExits);
+            await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
+        }
+    },
+    30_000,
+);
