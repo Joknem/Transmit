@@ -1,0 +1,145 @@
+:root {
+    --surface: #fffefa;
+    --outline: #dedbd2;
+    --blue-line: #b6ccdf;
+    --lift: 0 1px 2px #3a36280a, 0 3px 9px #3a362805;
+    --popup-shadow: 0 10px 28px #273d5421, 0 2px 6px #273d540a;
+}
+
+.yorozuya-paper :is(button, select, summary, input[type="checkbox"]):focus-visible {
+    outline: 2px solid #4683b6;
+    outline-offset: 2px;
+}
+
+.yorozuya-paper button:focus:not(:focus-visible) { outline: 0; }
+
+.pick-actions button, .submit-bar button, .settings-footer button, .peer-inbox button,
+.settings-group button:where(:not(.preference)), .home select,
+.home .toolbar :is(.add-target-button, .refresh-button) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 35px;
+    padding: 0 13px;
+    border-radius: 9px;
+    border: 1px solid var(--outline);
+    background: var(--surface);
+    box-shadow: var(--lift);
+    color: #494f56;
+    font: 550 13px/1.3 var(--font-ui);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color .15s, color .15s, border-color .15s, box-shadow .15s;
+}
+
+.yorozuya-paper :is(.pick-actions, .settings-group, .peer-inbox) button:not(.preference, :disabled):hover,
+.home .toolbar :is(.add-target-button, .refresh-button):not(:disabled):hover,
+.home .toolbar .add-target-button[aria-expanded="true"],
+.home select:not(:disabled):is(:hover, :open),
+.pick-actions:has(:popover-open) .location-trigger {
+    color: var(--paper-action);
+    background-color: #f3f8fc;
+    border-color: var(--blue-line);
+}
+
+.home button.primary {
+    color: white;
+    background-color: var(--paper-action);
+    border-color: #305881;
+    box-shadow: inset 0 1px #ffffff24, 0 2px 5px #345e8826;
+}
+.yorozuya-paper .home button.primary:not(:disabled):hover {
+    color: white;
+    background-color: var(--paper-action-hover);
+    border-color: var(--paper-action-hover);
+    box-shadow: 0 3px 9px #345e8830;
+}
+.home :is(button, select):disabled { opacity: .52; cursor: default; box-shadow: none; }
+.home .toolbar { gap: 8px; }
+.home .toolbar .add-target-button { color: var(--paper-action); padding: 0 11px; }
+.home .toolbar .refresh-button { width: 35px; padding: 0; }
+.home .toolbar .refresh-button svg { width: 16px; }
+.add-target-button:not(.import-target) svg:last-child, .location-trigger svg, .disclosure { transition: transform .16s; }
+.add-target-button[aria-expanded="true"] svg:last-child,
+.pick-actions:has(:popover-open) .location-trigger svg { transform: rotate(180deg); }
+
+.yorozuya-paper .add-target-menu, #location-menu, .yorozuya-paper select::picker(select) {
+    padding: 5px;
+    border: 1px solid var(--outline);
+    border-radius: 12px;
+    color: var(--ink);
+    background: var(--surface);
+    box-shadow: var(--popup-shadow);
+    font: 500 13px/1.4 var(--font-ui);
+}
+
+.yorozuya-paper .add-target-menu > button > svg, #location-menu svg { color: var(--paper-action); }
+.location-trigger { anchor-name: --locations; }
+#location-menu {
+    position: fixed;
+    position-anchor: --locations;
+    inset: auto;
+    top: anchor(bottom);
+    right: anchor(right);
+    position-try-fallbacks: flip-block;
+    margin: 6px 0;
+    width: 148px;
+}
+
+#location-menu button, .yorozuya-paper select option {
+    display: flex;
+    width: 100%;
+    min-height: 34px;
+    padding: 7px 10px;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 10px;
+    border: none;
+    border-radius: 7px;
+    color: var(--ink);
+    background: transparent;
+    box-shadow: none;
+    cursor: pointer;
+    font: 500 13px/1.4 var(--font-ui);
+}
+#location-menu button:is(:hover, :focus-visible), .yorozuya-paper select option:is(:hover, :focus-visible) {
+    color: var(--paper-action);
+    background-color: var(--paper-action-soft);
+    outline-offset: -2px;
+}
+
+/* 保留 select 的系统键盘操作和顶层弹出行为。 */
+.yorozuya-paper select, .yorozuya-paper select::picker(select) {
+    appearance: base-select;
+}
+.yorozuya-paper select::picker(select) {
+    margin-block: 5px;
+    min-width: max(140px, anchor-size(width));
+    max-height: min(280px, 50vh);
+    overflow-y: auto;
+    max-width: min(420px, 90vw);
+}
+.yorozuya-paper select::picker-icon {
+    content: "";
+    width: 7px;
+    height: 7px;
+    flex: none;
+    margin: -3px 3px 0 auto;
+    border-right: 1.6px solid currentColor;
+    border-bottom: 1.6px solid currentColor;
+    transform: rotate(45deg);
+}
+.yorozuya-paper select:open::picker-icon { transform: translateY(3px) rotate(225deg); }
+.yorozuya-paper select option:disabled { display: none; }
+.yorozuya-paper select option:checked { color: var(--paper-action); font-weight: 650; }
+.yorozuya-paper select option::checkmark { order: 1; margin-left: auto; color: var(--paper-action); }
+.yorozuya-paper select option { overflow-wrap: anywhere; white-space: normal; }
+.home select {
+    justify-content: space-between;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding-inline: 11px;
+    font-weight: 500;
+}

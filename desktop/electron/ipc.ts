@@ -1,3 +1,56 @@
+export type CloudAction =
+    | { type: "status" | "invite" | "cancel" | "folder" | "sync" }
+    | { type: "register"; invitation: string }
+    | { type: "remove" | "approve"; id: string; code?: string };
+
+export type CloudStatus = {
+    enrolled: boolean;
+    origin?: string;
+    name: string;
+    folder: string;
+    url?: string;
+    expires?: number;
+    error?: string;
+    online: boolean;
+    phones: { id: string; name: string; code: string | null; expires: number | null }[];
+    progress?: { name: string; bytes: number; total: number };
+    completed: number;
+};
+
+export type PhoneAction =
+    | { type: "start"; address?: string }
+    | { type: "choose-folder" | "stop" }
+    | { type: "approve" | "reject"; code: string };
+
+export type PhoneState = {
+    phase: "waiting" | "pending" | "connected" | "expired" | "stopped" | "error";
+    folder: string;
+    networks: { name: string; address: string }[];
+    address?: string;
+    url?: string;
+    expiresAt?: number;
+    client?: { address: string; name: string; code: string };
+    progress?: { name: string; bytes: number; total: number };
+    completed: number;
+    lastFile?: string;
+    error?: string;
+};
+
+export type QuickShortcut = string;
+
+export type DirectInboxSource = {
+    peerId: string;
+    inbox: string;
+    custom: boolean;
+    error?: string;
+};
+
+export type DirectInboxStatus = {
+    sources: DirectInboxSource[];
+    received: number;
+    error?: string;
+};
+
 export type PeerSettings = {
     peerId: string;
     serverId: string;
@@ -81,7 +134,7 @@ export type PickFilesRequest = {
 };
 
 export type CaptureClipboardImageResponse =
-    | { ok: true; file: PickedFilePayload }
+    | { ok: true; file: PickedFilePayload; preview?: string }
     | { ok: false; message: string };
 
 export type InspectDroppedPathsRequest = {
@@ -122,6 +175,7 @@ export type SendFilesRequest = {
 };
 
 export type SendFilesResponse = {
+    receiptWarning?: boolean;
     ok: boolean;
     taskIds: string[];
     errorCode?: TransferErrorCode;
@@ -284,6 +338,9 @@ export type TransferHistoryItem = {
     targetName: string;
     targetHost: string;
     destination?: string;
+    localFile?: string;
+    folderCount?: number;
+    missing?: boolean;
     status: TransferHistoryStatus;
     errorMessage?: string;
     startedAt: string;
@@ -423,3 +480,8 @@ export type PrepareRemoteDestinationResponse = {
     identityFile?: string;
     message?: string;
 };
+
+// 以系统默认程序打开常见文档和媒体，其余格式只定位到文件夹。
+export function canOpenDownload(file: string) {
+    return /\.(pdf|png|jpe?g|webp|gif|txt|mp3|mp4|mov|wav)$/i.test(file);
+}

@@ -28,6 +28,8 @@ const HISTORY_ITEM_KEYS = new Set([
     "targetName",
     "targetHost",
     "destination",
+    "localFile",
+    "folderCount",
     "status",
     "errorMessage",
     "startedAt",
@@ -82,6 +84,7 @@ function decodeHistoryItem(value: unknown): TransferHistoryItem | null {
     const targetHost = strictString(value.targetHost);
     const startedAt = strictString(value.startedAt);
     const finishedAt = strictString(value.finishedAt);
+    const localFile = optionalNonEmptyString(value, "localFile");
     const destination = optionalNonEmptyString(value, "destination");
     const errorMessage = optionalNonEmptyString(value, "errorMessage");
     if (
@@ -93,6 +96,9 @@ function decodeHistoryItem(value: unknown): TransferHistoryItem | null {
         !targetHost ||
         !startedAt ||
         !finishedAt ||
+        localFile === null ||
+        (value.folderCount !== undefined &&
+            (!Number.isSafeInteger(value.folderCount) || Number(value.folderCount) <= 0)) ||
         destination === null ||
         errorMessage === null
     ) {
@@ -129,6 +135,8 @@ function decodeHistoryItem(value: unknown): TransferHistoryItem | null {
         targetId,
         targetName,
         targetHost,
+        ...(localFile ? { localFile } : {}),
+        ...(value.folderCount ? { folderCount: Number(value.folderCount) } : {}),
         ...(destination ? { destination } : {}),
         status: value.status,
         ...(errorMessage ? { errorMessage } : {}),
@@ -239,6 +247,22 @@ export function recordTransferHistory(item: TransferHistoryItem) {
             version: TRANSFER_HISTORY_VERSION,
             entries,
         });
+    });
+}
+
+export function recordDirectHistory(items: TransferHistoryItem[]) {
+    return enqueueHistoryOperation(async () => {
+        const history = await readHistoryFileNow();
+        const known = new Set(history.entries.map((item) => item.taskId));
+        const fresh = items.filter((item) => {
+            if (known.has(item.taskId)) return false;
+            known.add(item.taskId);
+            return true;
+        });
+        if (!fresh.length) return 0;
+        const entries = sortHistoryEntries([...fresh, ...history.entries]).slice(0, MAX_HISTORY_ITEMS);
+        await writeHistoryFileNow({ version: TRANSFER_HISTORY_VERSION, entries });
+        return fresh.reduce((count, item) => count + (item.folderCount ?? 1), 0);
     });
 }
 

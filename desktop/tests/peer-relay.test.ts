@@ -22,6 +22,10 @@ vi.mock("electron", () => ({
     },
 }));
 
+import { prepareDirectInbox, publishDirectReceipt } from "../electron/direct-inbox";
+import { registerDirectInbox } from "../electron/direct-service";
+import { listTransferHistory } from "../electron/transfer-history";
+import type { TransferCheckpoint } from "../electron/transfer";
 import { writeDeviceConfig, type TargetConfigRecord } from "../electron/device-config";
 import { registerPeerHandlers } from "../electron/peer-service";
 import {
@@ -238,6 +242,53 @@ it.skipIf(!subsystem)(
                     relativePath: "资料/" + name,
                 });
             }
+            // 模拟对方关掉 Transmit 但保留系统 SSH 服务。直传完成后才读取回执。
+            const direct = path.join(cloud, "direct");
+            await fs.mkdir(direct);
+            const { directory } = await prepareDirectInbox(direct);
+            await fs.writeFile(path.join(direct, "two.txt"), "earlier");
+            const checkpoints: TransferCheckpoint[] = [];
+            const upload = await sendFilesWithSftp({
+                targetId: peer.id, targetName: peer.name,
+                host: peer.host, port: peer.port, username: peer.username,
+                hostKeyFingerprint: peer.hostKeyFingerprint, identityFile,
+                dest: "~/direct",
+                files: [...files, { ...files[1], id: "separate", relativePath: undefined }],
+            }, () => {}, {
+                onCheckpoint: (item) => { if (item.completed) checkpoints.push(item); },
+                onUploadsFinished: (sftp, dest) =>
+                    publishDirectReceipt(sftp, dest, "batch-1", checkpoints),
+            });
+            expect(upload.ok, upload.message).toBe(true);
+            expect(upload.receiptWarning).toBeUndefined();
+            const [receiptFile] = await fs.readdir(directory);
+            expect(receiptFile).toMatch(/^[a-f0-9]{64}\.json$/);
+            const manifest = await fs.readFile(path.join(directory, receiptFile), "utf8");
+            expect(manifest).not.toContain(identityFile);
+            expect(await listTransferHistory()).toHaveLength(0);
+            await savePeerSettings({ ...settings, inbox: direct });
+            const notify = vi.fn();
+            registerDirectInbox({ notify, track: (fn) => fn(), stopping: () => false });
+            const results = await Promise.all([invoke("direct:scan"), invoke("direct:scan")]);
+            expect(results.map((item) => item.received)).toEqual([3, 0]);
+            expect(notify).toHaveBeenCalledExactlyOnceWith(3);
+            const receivedEntries = await listTransferHistory();
+            expect(receivedEntries).toHaveLength(2);
+            expect(receivedEntries).toContainEqual(expect.objectContaining({
+                direction: "receive", fileName: "资料", folderCount: 2,
+                targetName: "电脑（局域网直传）", totalBytes: files[0].size + files[1].size,
+            }));
+            expect(receivedEntries).toContainEqual(expect.objectContaining({
+                direction: "receive", fileName: "two (1).txt", status: "complete",
+                localFile: path.join(await fs.realpath(direct), "two (1).txt"),
+            }));
+            expect(await fs.readdir(directory)).toEqual([]);
+            await fs.writeFile(path.join(directory, receiptFile), manifest);
+            expect((await invoke("direct:scan")).received).toBe(0);
+            expect(await listTransferHistory()).toEqual(receivedEntries);
+            expect(notify).toHaveBeenCalledTimes(1);
+            await savePeerSettings(settings);
+
             const sent = await invoke("peer:send", {
                 targetId: peer.id,
                 targetName: peer.name,

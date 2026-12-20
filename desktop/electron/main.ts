@@ -1,17 +1,24 @@
 import {
     app,
     BrowserWindow,
+    Notification,
     clipboard,
     dialog,
     ipcMain,
     shell,
     type MessageBoxOptions,
 } from "electron";
+import { canOpenDownload } from "./ipc.js";
+import { attachQuickWindow, restoreWindow } from "./quick-window.js";
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs/promises";
 import net from "node:net";
+import { publishDirectReceipt } from "./direct-inbox.js";
+import { registerCloud } from "./cloud-service.js";
+import { registerPhoneTransfer } from "./phone-service.js";
+import { registerDirectInbox } from "./direct-service.js";
 import { registerPeerHandlers } from "./peer-service.js";
 import { finishRelayDelivery } from "./peer-relay.js";
 import { AsyncMutex } from "./transfer-scheduler.js";
@@ -239,6 +246,7 @@ function prepareForExit() {
     }
 
     isPreparingToExit = true;
+    cloud.stop();
     beginSshCredentialShutdown();
     exitPreparationPromise = (async () => {
         let interruptedIds: string[] = [];
@@ -261,6 +269,7 @@ function prepareForExit() {
             );
         }
 
+        await stopPhoneTransfer();
         await waitForTransferOperations();
         clearSshSessionCredentials();
 
@@ -315,6 +324,7 @@ function requestApplicationExit(window?: BrowserWindow) {
         return;
     }
 
+    if (window) restoreWindow(window);
     const options: MessageBoxOptions = {
         type: "warning",
         title: "传输尚未完成",
@@ -654,6 +664,15 @@ ipcMain.handle(
     },
 );
 
+ipcMain.handle("files:pick-folders", async (): Promise<string[]> => {
+    if (isPreparingToExit) return [];
+    const result = await dialog.showOpenDialog({
+        title: "选择要发送的文件夹",
+        properties: ["openDirectory", "multiSelections"],
+    });
+    return result.canceled ? [] : result.filePaths;
+});
+
 ipcMain.handle("files:pick", async (
     _event,
     request?: PickFilesRequest,
@@ -710,11 +729,11 @@ ipcMain.handle(
                     return { ok: false, message: "应用正在退出" };
                 }
                 try {
-                    const file = await captureClipboardImage(
-                        clipboard.readImage(),
-                        app.getPath("userData"),
-                    );
-                    return { ok: true, file };
+                    const image = clipboard.readImage();
+                    const file = await captureClipboardImage(image, app.getPath("userData"));
+                    const { width, height } = image.getSize();
+                    const preview = image.resize(width >= height ? { width: 80 } : { height: 80 });
+                    return { ok: true, file, preview: preview.toDataURL() };
                 } catch (error) {
                     reportDiagnostic(
                         "warn",
@@ -989,6 +1008,7 @@ type HistoryEmitterOptions = {
     targetHost: string;
     destination?: string;
     initialTasks?: PersistedTransferTask[];
+    downloadPaths?: Map<string, string>;
 };
 
 function createHistoryEmitter(options: HistoryEmitterOptions) {
@@ -1183,6 +1203,9 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
                         ...(options.destination
                             ? { destination: options.destination }
                             : {}),
+                        ...(update.status === "complete" && options.downloadPaths?.has(update.id)
+                            ? { localFile: options.downloadPaths.get(update.id) }
+                            : {}),
                         status: update.status as TransferHistoryStatus,
                         ...(update.errorMessage
                             ? { errorMessage: update.errorMessage }
@@ -1236,9 +1259,15 @@ function getTransferCheckpoint(
 function createReliabilityOptions(
     batch: TransferJournalBatch,
     tasks: PersistedTransferTask[],
+    downloadPaths: Map<string, string>,
     onPersistenceFailure: () => void,
 ): TransferReliabilityOptions {
+    const completedUploads: TransferCheckpoint[] = [];
     return {
+        ...(!batch.delivery && batch.direction === "send" ? {
+            onUploadsFinished: (sftp, directory) =>
+                publishDirectReceipt(sftp, directory, batch.id, completedUploads),
+        } : {}),
         checkpoints: tasks.flatMap((task) => {
             const checkpoint = getTransferCheckpoint(batch.direction, task);
             return checkpoint ? [checkpoint] : [];
@@ -1247,6 +1276,11 @@ function createReliabilityOptions(
             ? { downloadDirectoryLayout: batch.downloadDirectoryLayout }
             : {}),
         onCheckpoint: async (checkpoint) => {
+            if (batch.direction === "receive") {
+                downloadPaths.set(checkpoint.taskId, checkpoint.finalPath);
+            } else if (checkpoint.completed && !batch.delivery) {
+                completedUploads.push(checkpoint);
+            }
             try {
                 const updated = await reconcileTransferJournalTask(
                     batch.id,
@@ -1336,6 +1370,24 @@ async function finalizeRelayBatch(id: string) {
     });
 }
 
+const cloud = registerCloud({
+    stopping: () => isPreparingToExit,
+    track: trackActiveTransfer,
+    notify: notifyReceived,
+});
+
+const stopPhoneTransfer = registerPhoneTransfer({
+    stopping: () => isPreparingToExit,
+    track: trackActiveTransfer,
+    notify: notifyReceived,
+});
+
+const startDirectInbox = registerDirectInbox({
+    stopping: () => isPreparingToExit,
+    track: trackSshOperation,
+    notify: notifyReceived,
+});
+
 registerPeerHandlers({
     stopping: () => isPreparingToExit,
     probe: checkTcpConnection,
@@ -1360,8 +1412,10 @@ async function executeJournalBatch(
         return { ok: false, taskIds: [], message: "没有可恢复的传输任务" };
     }
 
+    const downloadPaths = new Map<string, string>();
     const history = createHistoryEmitter({
         batchId: batch.id,
+        downloadPaths,
         startedAt: batch.startedAt,
         files,
         direction: batch.direction,
@@ -1378,6 +1432,7 @@ async function executeJournalBatch(
     const reliability = createReliabilityOptions(
         batch,
         selectedTasks,
+        downloadPaths,
         () => {
             reliabilityWriteFailed = true;
         },
@@ -1472,6 +1527,9 @@ async function executeJournalBatch(
             });
         });
     }
+    if (batch.direction === "receive" && response.ok && !finalizationFailed) {
+        notifyReceived(files.length);
+    }
     if (finalizationFailed && response.ok) {
         return {
             ...response,
@@ -1526,9 +1584,75 @@ async function reportJournalCreationFailure(
     } satisfies SendFilesResponse;
 }
 
-ipcMain.handle("history:list", (): Promise<TransferHistoryItem[]> =>
-    listTransferHistory(),
-);
+function notifyReceived(count: number) {
+    const [window] = BrowserWindow.getAllWindows();
+    if (!window || window.isFocused() || !Notification.isSupported()) return;
+    try {
+        const notification = new Notification({
+            title: "Transmit · 已接收文件",
+            body: count + " 个文件已保存，点击查看传输记录",
+        });
+        notification.on("click", () => {
+            if (window.isDestroyed()) return;
+            restoreWindow(window);
+            window.webContents.send("history:show");
+        });
+        notification.show();
+    } catch {
+        reportDiagnostic("warn", "notification", "receive-notification-failed");
+    }
+}
+
+ipcMain.handle("history:access-download", async (
+    _event, id: unknown, open: unknown,
+): Promise<OpenLocalPathResponse> => {
+    if (typeof id !== "string" || typeof open !== "boolean") return { ok: false };
+    const entry = (await listTransferHistory()).find((item) => item.id === id);
+    if (entry?.direction !== "receive" || entry.status !== "complete" ||
+        !entry.destination || !path.isAbsolute(entry.destination)) return { ok: false };
+
+    const base = await fs.realpath(entry.destination);
+    if (!(await fs.stat(base)).isDirectory()) return { ok: false };
+    // 旧记录没有重名处理后的实际文件名，只打开已知的下载目录。
+    if (!entry.localFile) {
+        if (open) return { ok: false };
+        const message = await shell.openPath(base);
+        return message ? { ok: false, message } : { ok: true };
+    }
+    const file = await fs.realpath(entry.localFile);
+    if (!isPathStrictlyWithin(base, file) || (await fs.lstat(entry.localFile)).isSymbolicLink())
+        return { ok: false };
+    const attrs = await fs.stat(file);
+    if (entry.folderCount) {
+        if (open || !attrs.isDirectory()) return { ok: false };
+        const message = await shell.openPath(file);
+        return message ? { ok: false, message } : { ok: true };
+    }
+    if (!attrs.isFile()) return { ok: false };
+    if (open) {
+        if (!canOpenDownload(file)) {
+            return { ok: false, message: "请在所在文件夹中确认后打开此类型的文件" };
+        }
+        const message = await shell.openPath(file);
+        return message ? { ok: false, message } : { ok: true };
+    }
+    shell.showItemInFolder(file);
+    return { ok: true };
+});
+
+ipcMain.handle("history:list", async (): Promise<TransferHistoryItem[]> => {
+    const entries = await listTransferHistory();
+    await Promise.all(entries.map(async (entry) => {
+        if (!entry.localFile || entry.direction !== "receive") return;
+        try {
+            const attrs = await fs.lstat(entry.localFile);
+            entry.missing = entry.folderCount ? !attrs.isDirectory() : !attrs.isFile();
+        } catch {
+            entry.missing = true;
+        }
+    }));
+    return entries;
+});
 
 function includeResolvedIdentity<T extends object>(
     response: T,
@@ -2207,6 +2331,9 @@ async function recordJournalTaskHistory(
                           : batch.request.localDirectory,
               }
             : {}),
+        ...(batch.direction === "receive" && task.status === "complete" && task.finalPath
+            ? { localFile: task.finalPath }
+            : {}),
         status: task.status,
         ...(task.errorMessage
             ? { errorMessage: task.errorMessage }
@@ -2581,12 +2708,16 @@ ipcMain.handle("window:close", (event): void => {
     BrowserWindow.fromWebContents(event.sender)?.close();
 });
 
+ipcMain.handle("window:quit", (event): void => {
+    if (BrowserWindow.fromWebContents(event.sender)) app.quit();
+});
+
 function createWindow() {
     const window = new BrowserWindow({
-        width: 1120,
-        height: 820,
-        minWidth: 980,
-        minHeight: 700,
+        width: 960,
+        height: 740,
+        minWidth: 820,
+        minHeight: 620,
         title: "Transmit",
         backgroundColor: "#f7f3e9",
         autoHideMenuBar: process.platform === "win32",
@@ -2623,27 +2754,16 @@ function createWindow() {
         window.on("unmaximize", sendMaximizedState);
     }
 
-    window.on("close", (event) => {
-        if (allowExitWithActiveTransfers) {
-            return;
-        }
-        if (isPreparingToExit) {
-            event.preventDefault();
-            return;
-        }
-        if (!hasActiveTransfers()) {
-            return;
-        }
-
-        event.preventDefault();
-        requestApplicationExit(window);
-    });
-
     window.webContents.setWindowOpenHandler(({ url }) => {
         shell.openExternal(url);
         return { action: "deny" };
     });
+    window.once("closed", () => void stopPhoneTransfer());
+    window.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+        if (mainFrame && !inPlace) void stopPhoneTransfer();
+    });
     window.webContents.on("render-process-gone", (_event, details) => {
+        void stopPhoneTransfer();
         reportDiagnostic("error", "renderer", "process-gone", details);
     });
     window.webContents.on("unresponsive", () => {
@@ -2662,6 +2782,13 @@ function createWindow() {
         },
     );
 
+    cloud.start();
+    startDirectInbox(window);
+    try {
+        attachQuickWindow(window, () => allowExitWithActiveTransfers);
+    } catch {
+        reportDiagnostic("warn", "window", "tray-unavailable");
+    }
     if (app.isPackaged) {
         window.loadFile(path.join(__dirname, "../dist/index.html"));
     } else {
@@ -2688,23 +2815,15 @@ if (!hasSingleInstanceLock) {
         void finishApplicationExit();
     });
 
-    app.on("second-instance", () => {
+    const reopenWindow = () => {
         const [window] = BrowserWindow.getAllWindows();
-        if (!window) {
-            if (app.isReady()) {
-                createWindow();
-            }
-            return;
-        }
-
-        if (window.isMinimized()) {
-            window.restore();
-        }
-        window.show();
-        window.focus();
-    });
+        if (window) restoreWindow(window);
+        else if (app.isReady()) createWindow();
+    };
+    app.on("second-instance", reopenWindow);
 
     app.whenReady().then(async () => {
+        if (process.platform === "win32") app.setAppUserModelId("dev.joknem.transmit");
         await initializeDiagnosticLogging().catch(() => undefined);
         let startupPersistenceWasReset = false;
         setDurableJsonEventListener((event) => {
@@ -2778,11 +2897,7 @@ if (!hasSingleInstanceLock) {
         }
         createWindow();
 
-        app.on("activate", () => {
-            if (BrowserWindow.getAllWindows().length === 0) {
-                createWindow();
-            }
-        });
+        app.on("activate", reopenWindow);
     });
 
     app.on("window-all-closed", () => {

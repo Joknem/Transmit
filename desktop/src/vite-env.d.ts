@@ -49,16 +49,29 @@ declare global {
     interface Window {
         transmit?: {
             version: string;
+            cloud: (action: import("../electron/ipc").CloudAction) => Promise<import("../electron/ipc").CloudStatus>;
+            onCloud: (callback: (state: import("../electron/ipc").CloudStatus) => void) => () => void;
+            phoneTransfer: (action: import("../electron/ipc").PhoneAction) => Promise<import("../electron/ipc").PhoneState>;
+            onPhoneStatus: (callback: (state: import("../electron/ipc").PhoneState) => void) => () => void;
+            onDirectStatus: (callback: (status: import("../electron/ipc").DirectInboxStatus) => void) => () => void;
+            scanDirectInbox: () => Promise<import("../electron/ipc").DirectInboxStatus | null>;
+            configureDirectInbox: (id: string, remove?: boolean) => Promise<import("../electron/ipc").DirectInboxStatus | null>;
             peerSettings: () => Promise<PeerSettings | null>;
             configurePeer: (settings: Omit<PeerSettings, "inbox"> | null) => Promise<PeerSettings | null>;
             peerRoute: (id: string) => Promise<PeerRoute | null>;
             relayFiles: (request: SendFilesRequest) => Promise<SendFilesResponse>;
             syncPeer: (key?: string) => Promise<PeerSyncResult>;
+            setCompact: (value: boolean) => Promise<boolean>;
+            setQuickShortcut: (value: import("../electron/ipc").QuickShortcut) => Promise<boolean>;
+            onRequestMode: (callback: (compact: boolean) => void) => () => void;
+            onShowHistory: (callback: () => void) => () => void;
             onPeerIncoming: (callback: (request: DownloadFilesRequest) => void) => () => void;
             platform: string;
             listTargets: () => Promise<Device[]>;
             checkTargets: () => Promise<Device[]>;
             listSshCandidates: () => Promise<Device[]>;
+            pickFolders: () => Promise<string[]>;
+            accessDownload: (id: string, open: boolean) => Promise<OpenLocalPathResponse>;
             pickFiles: (request?: PickFilesRequest) => Promise<PickedFile[]>;
             captureClipboardImage: () => Promise<CaptureClipboardImageResponse>;
             getPathForFile: (file: File) => string;
@@ -127,6 +140,7 @@ declare global {
             minimizeWindow: () => Promise<void>;
             toggleMaximizeWindow: () => Promise<boolean>;
             isWindowMaximized: () => Promise<boolean>;
+            quitApp: () => Promise<void>;
             closeWindow: () => Promise<void>;
             onWindowMaximizedChange: (
                 callback: (maximized: boolean) => void,

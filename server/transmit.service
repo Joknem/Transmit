@@ -1,0 +1,19 @@
+[Unit]
+Description=Transmit mobile relay
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/transmit-server
+ExecStart=%h/transmit-server/runtime/bin/node index.mjs
+Environment=NODE_ENV=production
+Environment=TRANSMIT_ORIGIN=https://192.0.2.1
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+LimitNOFILE=2048
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

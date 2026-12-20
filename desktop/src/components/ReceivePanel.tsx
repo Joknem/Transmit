@@ -5,7 +5,6 @@ import {
     File,
     Folder,
     FolderOpen,
-    HardDriveDownload,
     RefreshCw,
 } from "lucide-react";
 import type {
@@ -13,6 +12,7 @@ import type {
     RemoteDirectoryEntry,
 } from "../../electron/ipc";
 import type { Device } from "../types";
+import { deviceIcons } from "./DeviceCard";
 import { formatSize } from "./FilePicker";
 import { ElizabethEmptyState } from "./YorozuyaDecor";
 
@@ -338,7 +338,6 @@ export function ReceivePanel({
         <>
             <div className="content-header receive-header">
                 <div>
-                    <p className="eyebrow">接收</p>
                     <h1 className="page-title">从设备下载</h1>
                 </div>
             </div>
@@ -359,34 +358,37 @@ export function ReceivePanel({
                         </button>
                     </div>
                     <div className="receive-device-list">
-                        {devices.map((device) => (
-                            <button
-                                className={
-                                    device.id === selectedDeviceId
-                                        ? "receive-device active"
-                                        : "receive-device"
-                                }
-                                type="button"
-                                key={device.id}
-                                disabled={device.state !== "在线"}
-                                onClick={() => void selectDevice(device)}
-                            >
-                                <span>
-                                    <HardDriveDownload size={17} />
-                                </span>
-                                <div>
-                                    <strong>{device.name}</strong>
-                                    <small>{device.detail}</small>
-                                </div>
-                                <i
+                        {devices.map((device) => {
+                            const Icon = deviceIcons[device.type];
+                            return (
+                                <button
                                     className={
-                                        device.state === "在线"
-                                            ? "online"
-                                            : "offline"
+                                        device.id === selectedDeviceId
+                                            ? "receive-device active"
+                                            : "receive-device"
                                     }
-                                />
-                            </button>
-                        ))}
+                                    type="button"
+                                    key={device.id}
+                                    disabled={device.state !== "在线"}
+                                    onClick={() => void selectDevice(device)}
+                                >
+                                    <span>
+                                        <Icon size={17} />
+                                    </span>
+                                    <div>
+                                        <strong>{device.name}</strong>
+                                        <small>{device.detail}</small>
+                                    </div>
+                                    <i
+                                        className={
+                                            device.state === "在线"
+                                                ? "online"
+                                                : "offline"
+                                        }
+                                    />
+                                </button>
+                            );
+                        })}
                         {!isCheckingTargets && devices.length === 0 && (
                             <p className="receive-no-device">暂无已保存设备</p>
                         )}

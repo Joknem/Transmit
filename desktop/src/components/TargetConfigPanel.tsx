@@ -798,7 +798,7 @@ export function TargetConfigPanel({
                             onChange={(event) =>
                                 updateForm("name", event.target.value)
                             }
-                            placeholder="Macbook"
+                            placeholder="例如 办公电脑、家庭 NAS"
                         />
                     </label>
 
@@ -837,7 +837,7 @@ export function TargetConfigPanel({
                                     updateForm("username", event.target.value)
                                 }
                                 disabled={isOperationBusy}
-                                placeholder="例如 joknem"
+                                placeholder="远端登录用户名"
                             />
                         </label>
                         <div className="config-field destination-config-field">

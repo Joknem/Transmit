@@ -1,7 +1,7 @@
 import type { PickedFile } from "../types";
-import { Folder, LoaderCircle, Plus, Trash2, X } from "lucide-react";
-import { UploadCloud } from "lucide-react";
 import {
+    ChevronDown, FilePlus2, Folder, FolderPlus, LoaderCircle, Monitor,
+    Plus, Trash2, UploadCloud, X,
     File as FileIcon,
     FileArchive,
     FileText,
@@ -10,29 +10,26 @@ import {
     Video,
 } from "lucide-react";
 import { useRef, type DragEvent } from "react";
-import { JustawayAccent } from "./YorozuyaDecor";
+import sadaharu from "../assets/yorozuya/sadaharu.png";
+import type { FilePickerLocation } from "../../electron/ipc";
 
-type PickedFileListProps = {
+type PickerActions = {
+    onOpenFilePicker: (location?: FilePickerLocation) => void;
+    onOpenFolder: () => void;
+};
+
+type PickedFileListProps = PickerActions & {
     pickedFiles: PickedFile[];
     onRemove: (ids: string[]) => void;
-    onOpenFilePicker: () => void;
     onFilesDragStart: () => void;
     onFilesDragEnd: () => void;
 };
 
-type FilePickerAreaProps = {
+type FilePickerAreaProps = PickedFileListProps & {
     onDropFiles: (files: File[]) => void | Promise<void>;
-    onOpenFilePicker: () => void;
-    pickedFiles: PickedFile[];
-    onRemove: (ids: string[]) => void;
-    onFilesDragStart: () => void;
-    onFilesDragEnd: () => void;
+    recipient?: string;
+    needsRecipient?: boolean;
     isInspecting?: boolean;
-};
-
-type DropZoneProps = {
-    onOpenFilePicker: () => void;
-    disabled?: boolean;
 };
 
 function createFileDragPreview(fileCount: number) {
@@ -55,27 +52,59 @@ function createFileDragPreview(fileCount: number) {
     return preview;
 }
 
-function DropZone({ onOpenFilePicker, disabled }: DropZoneProps) {
+const locations = [
+    { id: "desktop", label: "桌面", Icon: Monitor },
+    { id: "documents", label: "文档", Icon: FileText },
+    { id: "pictures", label: "图片", Icon: Image },
+] as const;
+
+function LocationPicker({ onOpenFilePicker }: Pick<PickerActions, "onOpenFilePicker">) {
+    const menu = useRef<HTMLDivElement>(null);
     return (
-        <div className="drop-zone">
-            <span className="drop-zone-kicker">万事屋 · FILE DELIVERY</span>
-            <button
-                className="drop-icon"
-                type="button"
-                onClick={onOpenFilePicker}
-                disabled={disabled}
-                aria-label="选择要发送的文件"
-            >
-                <UploadCloud size={38} strokeWidth={2.2} />
+        <>
+            <button type="button" popoverTarget="location-menu" className="location-trigger"
+                aria-label="从常用位置选择文件">
+                常用位置 <ChevronDown size={14} />
             </button>
-            <strong>拖拽文件到这里</strong>
-            <span className="drop-zone-hint">
-                文件或文件夹均可，也可以点击图标选择
-            </span>
-            <span className="drop-zone-paste-hint">
-                也可直接粘贴剪贴板图片
-            </span>
-            <JustawayAccent />
+            <div id="location-menu" popover="auto" ref={menu} role="group" aria-label="常用位置"
+                onToggle={(event) => {
+                    if (event.newState === "open") menu.current?.querySelector("button")?.focus();
+                }}
+                onKeyDown={(event) => {
+                    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                    event.preventDefault();
+                    const options = Array.from(event.currentTarget.querySelectorAll("button"));
+                    const index = options.findIndex((option) => option === document.activeElement);
+                    options[(index + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length].focus();
+                }}>
+                {locations.map(({ id, label, Icon }) => (
+                    <button key={id} type="button" onClick={() => {
+                        menu.current?.hidePopover();
+                        onOpenFilePicker(id);
+                    }}>
+                        <Icon size={16} /> {label}
+                    </button>
+                ))}
+            </div>
+        </>
+    );
+}
+
+function DropZone({ onOpenFilePicker, onOpenFolder, recipient, needsRecipient }:
+    PickerActions & Pick<FilePickerAreaProps, "recipient" | "needsRecipient">) {
+    return (
+        <div className="landing-zone">
+            <span className="upload-mark"><UploadCloud size={32} strokeWidth={1.7} /></span>
+            <strong>{recipient ? <>拖入文件，发送给 <em>{recipient}</em></> : needsRecipient ? "请选择接收设备，或将文件拖到设备上" : "拖入文件或文件夹"}</strong>
+            <div className="pick-actions">
+                <button className="primary" type="button" onClick={() => onOpenFilePicker()}>
+                    <FilePlus2 size={16} />选择文件
+                </button>
+                <button type="button" onClick={onOpenFolder}><FolderPlus size={16} />选择文件夹</button>
+                <LocationPicker onOpenFilePicker={onOpenFilePicker} />
+            </div>
+            <small><kbd>{window.transmit?.platform === "darwin" ? "⌘ V" : "Ctrl + V"}</kbd> 粘贴图片 · 拖到设备可直接发送</small>
+            <img className="home-mascot" alt="" draggable={false} src={sadaharu} />
         </div>
     );
 }
@@ -143,6 +172,7 @@ function PickedFileList({
     pickedFiles,
     onRemove,
     onOpenFilePicker,
+    onOpenFolder,
     onFilesDragStart,
     onFilesDragEnd,
 }: PickedFileListProps) {
@@ -212,13 +242,12 @@ function PickedFileList({
                         {pickedFiles.length} 个文件 · {formatSize(totalSize)}
                     </strong>
                 </div>
-                <span className="picked-files-send-hint">
-                    点击上方设备，或拖动此清单发送
-                </span>
                 <div className="picked-files-actions">
-                    <button type="button" onClick={onOpenFilePicker}>
-                        <Plus size={14} />
-                        继续添加
+                    <button type="button" onClick={() => onOpenFilePicker()}>
+                        <Plus size={14} /> 文件
+                    </button>
+                    <button type="button" onClick={onOpenFolder}>
+                        <Folder size={14} /> 文件夹
                     </button>
                     <button
                         className="is-danger"
@@ -285,7 +314,7 @@ function PickedFileList({
                             title={file.name}
                         >
                             <span className="picked-file-row-icon">
-                                {getFileIcon(file, 21)}
+                                {file.preview ? <img src={file.preview} alt="" /> : getFileIcon(file, 21)}
                             </span>
                             <span className="picked-file-row-copy">
                                 <strong>{file.name}</strong>
@@ -311,6 +340,9 @@ function PickedFileList({
 
 export function FilePickerArea({
     onDropFiles,
+    recipient,
+    needsRecipient,
+    onOpenFolder,
     onOpenFilePicker,
     pickedFiles,
     onRemove,
@@ -358,10 +390,13 @@ export function FilePickerArea({
             {pickedFiles.length === 0 ? (
                 <DropZone
                     onOpenFilePicker={onOpenFilePicker}
-                    disabled={isInspecting}
+                    onOpenFolder={onOpenFolder}
+                    recipient={recipient}
+                    needsRecipient={needsRecipient}
                 />
             ) : (
                 <PickedFileList
+                    onOpenFolder={onOpenFolder}
                     pickedFiles={pickedFiles}
                     onRemove={onRemove}
                     onOpenFilePicker={onOpenFilePicker}

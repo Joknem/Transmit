@@ -48,12 +48,45 @@ import type {
 } from "./ipc.js";
 
 contextBridge.exposeInMainWorld("transmit", {
-    version: "0.3.5",
+    version: "0.6.0",
+    cloud: (action: import("./ipc.js").CloudAction) => ipcRenderer.invoke("cloud:action", action),
+    onCloud: (callback: (state: import("./ipc.js").CloudStatus) => void) => {
+        const listener = (_event: IpcRendererEvent, value: import("./ipc.js").CloudStatus) => callback(value);
+        ipcRenderer.on("cloud:status", listener);
+        return () => { ipcRenderer.removeListener("cloud:status", listener); };
+    },
+    phoneTransfer: (action: import("./ipc.js").PhoneAction) =>
+        ipcRenderer.invoke("phone:action", action),
+    onPhoneStatus: (callback: (status: import("./ipc.js").PhoneState) => void) => {
+        const listener = (_event: IpcRendererEvent, status: import("./ipc.js").PhoneState) => callback(status);
+        ipcRenderer.on("phone:status", listener);
+        return () => { ipcRenderer.removeListener("phone:status", listener); };
+    },
+    onDirectStatus: (callback: (status: import("./ipc.js").DirectInboxStatus) => void) => {
+        const listener = (_event: IpcRendererEvent, status: import("./ipc.js").DirectInboxStatus) => callback(status);
+        ipcRenderer.on("direct:status", listener);
+        return () => { ipcRenderer.removeListener("direct:status", listener); };
+    },
+    scanDirectInbox: () => ipcRenderer.invoke("direct:scan"),
+    configureDirectInbox: (id: string, remove = false) => ipcRenderer.invoke("direct:configure", id, remove),
     peerSettings: () => ipcRenderer.invoke("peer:settings"),
     configurePeer: (settings: Omit<import("./ipc.js").PeerSettings, "inbox"> | null) => ipcRenderer.invoke("peer:configure", settings),
     peerRoute: (id: string) => ipcRenderer.invoke("peer:route", id),
     relayFiles: (request: SendFilesRequest) => ipcRenderer.invoke("peer:send", request),
     syncPeer: (key?: string) => ipcRenderer.invoke("peer:sync", key),
+    setCompact: (value: boolean) => ipcRenderer.invoke("window:compact", value),
+    setQuickShortcut: (value: import("./ipc.js").QuickShortcut) =>
+        ipcRenderer.invoke("window:shortcut", value),
+    onRequestMode: (callback: (compact: boolean) => void) => {
+        const listener = (_event: IpcRendererEvent, compact: boolean) => callback(compact);
+        ipcRenderer.on("window:request-mode", listener);
+        return () => { ipcRenderer.removeListener("window:request-mode", listener); };
+    },
+    onShowHistory: (callback: () => void) => {
+        const listener = () => callback();
+        ipcRenderer.on("history:show", listener);
+        return () => { ipcRenderer.removeListener("history:show", listener); };
+    },
     onPeerIncoming: (callback: (request: DownloadFilesRequest) => void) => {
         const listener = (_event: IpcRendererEvent, request: DownloadFilesRequest) => callback(request);
         ipcRenderer.on("peer:incoming", listener);
@@ -63,6 +96,9 @@ contextBridge.exposeInMainWorld("transmit", {
     listTargets: () => ipcRenderer.invoke("targets:list"),
     checkTargets: () => ipcRenderer.invoke("targets:check"),
     listSshCandidates: () => ipcRenderer.invoke("targets:ssh-candidates"),
+    pickFolders: (): Promise<string[]> => ipcRenderer.invoke("files:pick-folders"),
+    accessDownload: (id: string, open: boolean): Promise<OpenLocalPathResponse> =>
+        ipcRenderer.invoke("history:access-download", id, open),
     pickFiles: (request?: PickFilesRequest): Promise<PickedFilePayload[]> =>
         ipcRenderer.invoke("files:pick", request),
     captureClipboardImage: (): Promise<CaptureClipboardImageResponse> =>
@@ -160,6 +196,7 @@ contextBridge.exposeInMainWorld("transmit", {
         ipcRenderer.invoke("window:toggle-maximize"),
     isWindowMaximized: (): Promise<boolean> =>
         ipcRenderer.invoke("window:is-maximized"),
+    quitApp: (): Promise<void> => ipcRenderer.invoke("window:quit"),
     closeWindow: (): Promise<void> => ipcRenderer.invoke("window:close"),
     onWindowMaximizedChange: (callback: (maximized: boolean) => void) => {
         const listener = (

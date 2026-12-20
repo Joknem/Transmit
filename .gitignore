@@ -34,6 +34,7 @@ tmp/
 temp/
 
 # Local environment and machine-specific config
+desktop/.npmrc
 .env
 .env.*
 !.env.example
@@ -51,6 +52,8 @@ id_ecdsa.*
 *.pem
 *.key
 config.json
+cloud.invite
+cloud.json
 history.json
 transfers.json
 backups/

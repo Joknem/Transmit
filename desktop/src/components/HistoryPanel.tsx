@@ -10,16 +10,20 @@ import {
     Trash2,
     XCircle,
 } from "lucide-react";
-import type { TransferHistoryItem } from "../../electron/ipc";
+import { relayStatus } from "../transfer-home";
+import { canOpenDownload, type PeerDeliveryStatus, type TransferHistoryItem } from "../../electron/ipc";
 import { formatSize } from "./FilePicker";
 
 type HistoryPanelProps = {
     entries: TransferHistoryItem[];
+    deliveries: PeerDeliveryStatus[];
     isLoading: boolean;
     errorMessage: string | null;
     onRefresh: () => void;
     onClear: () => void;
     onOpenLogs: () => void;
+    onReveal: (entry: TransferHistoryItem, open?: boolean) => void;
+    children?: React.ReactNode;
 };
 
 type HistoryFilter = "all" | "send" | "receive" | "complete" | "failed";
@@ -51,11 +55,14 @@ function getStatusContent(status: TransferHistoryItem["status"]) {
 
 export function HistoryPanel({
     entries,
+    deliveries,
     isLoading,
     errorMessage,
     onRefresh,
     onClear,
     onOpenLogs,
+    onReveal,
+    children,
 }: HistoryPanelProps) {
     const [filter, setFilter] = useState<HistoryFilter>("all");
     const filterOptions: Array<{ id: HistoryFilter; label: string }> = [
@@ -82,7 +89,6 @@ export function HistoryPanel({
         <section className="content-panel history-panel">
             <div className="content-header history-header">
                 <div>
-                    <p className="eyebrow">委托簿</p>
                     <h1 className="page-title">传输记录</h1>
                 </div>
                 <div className="history-actions">
@@ -115,6 +121,7 @@ export function HistoryPanel({
                 </div>
             </div>
 
+            {children}
             <div className="history-filters" aria-label="筛选传输记录">
                 {filterOptions.map((option) => (
                     <button
@@ -176,6 +183,7 @@ export function HistoryPanel({
                 <div className="history-list" aria-label="传输历史列表">
                     {visibleEntries.map((entry) => {
                         const { label, Icon } = getStatusContent(entry.status);
+                        const receipt = relayStatus(entry, deliveries);
                         const DirectionIcon =
                             entry.direction === "receive"
                                 ? ArrowDownLeft
@@ -205,15 +213,25 @@ export function HistoryPanel({
                                                 ? formatSize(entry.totalBytes)
                                                 : `${formatSize(entry.transferredBytes)} / ${formatSize(entry.totalBytes)}`}
                                         </span>
+                                        {entry.folderCount && <span>文件夹 · {entry.folderCount} 个文件</span>}
                                         <i />
                                         <span>{entry.targetHost}</span>
-                                        {entry.destination && (
+                                        {entry.destination && !receipt && (
                                             <>
                                                 <i />
                                                 <span>{entry.destination}</span>
                                             </>
                                         )}
                                     </div>
+                                    {entry.missing && <p>文件已移动、删除或暂时无法访问</p>}
+                                    {!entry.missing && entry.direction === "receive" && entry.status === "complete" && entry.destination && (
+                                        <div className="received-actions">
+                                            {!entry.folderCount && entry.localFile && canOpenDownload(entry.localFile) && (
+                                                <button type="button" onClick={() => onReveal(entry, true)}>打开文件</button>
+                                            )}
+                                            <button type="button" onClick={() => onReveal(entry)}>{entry.folderCount ? "打开文件夹" : "打开所在文件夹"}</button>
+                                        </div>
+                                    )}
                                     {entry.errorMessage && (
                                         <p title={entry.errorMessage}>
                                             {entry.errorMessage}
@@ -223,7 +241,7 @@ export function HistoryPanel({
                                 <div className="history-item-state">
                                     <span className="history-status">
                                         <Icon size={15} />
-                                        {label}
+                                        {receipt ?? label}
                                     </span>
                                     <time dateTime={entry.finishedAt}>
                                         {formatHistoryTime(entry.finishedAt)}

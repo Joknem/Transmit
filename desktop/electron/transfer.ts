@@ -89,6 +89,7 @@ export type TransferCleanupResult = {
 export type TransferReliabilityOptions = {
     checkpoints?: TransferCheckpoint[];
     downloadDirectoryLayout?: SerializedDownloadDirectoryLayout;
+    onUploadsFinished?: (sftp: SFTPWrapper, directory: string) => Promise<void>;
     onCheckpoint?: (checkpoint: TransferCheckpoint) => void | Promise<void>;
     onCleanup?: (result: TransferCleanupResult) => void | Promise<void>;
     onDirectoryLayout?: (
@@ -140,6 +141,7 @@ class TransferPauseGate extends Transform {
             pausedChunk.callback(error);
             return;
         }
+        this.once("error", () => undefined);
         this.destroy(error);
     }
 
@@ -271,6 +273,17 @@ function getInterruptionError() {
     };
 }
 
+// 取消或断线时流可能已经被 pipeline 释放，没有监听者的 error 会被 Node 当成
+// 未捕获异常抛出。这里挂一个一次性监听，错误仍会通过 pipeline 正常传播。
+function destroyTransferStream(
+    stream: Readable | Writable | undefined,
+    error: Error,
+) {
+    if (!stream || stream.destroyed) return;
+    stream.once("error", () => undefined);
+    stream.destroy(error);
+}
+
 function interruptBatchTransfers(batch: TransferBatch) {
     const { error, classified } = getInterruptionError();
     batch.controls.forEach((control) => {
@@ -292,8 +305,8 @@ function interruptBatchTransfers(batch: TransferBatch) {
         }
         control.resumeWaiting?.();
         control.pauseGate?.abortFlow(error);
-        control.readStream?.destroy(error);
-        control.remoteStream?.destroy(error);
+        destroyTransferStream(control.readStream, error);
+        destroyTransferStream(control.remoteStream, error);
     });
 }
 
@@ -2347,8 +2360,8 @@ function controlTransfer(
     control.resumeWaiting?.();
     const cancelError = new Error("用户取消了传输");
     control.pauseGate?.abortFlow(cancelError);
-    control.readStream?.destroy(cancelError);
-    control.remoteStream?.destroy(cancelError);
+    destroyTransferStream(control.readStream, cancelError);
+    destroyTransferStream(control.remoteStream, cancelError);
     if (
         control.batch.controls.every(
             (batchControl) =>
@@ -2406,8 +2419,8 @@ export function interruptActiveTransfers() {
         }
         control.resumeWaiting?.();
         control.pauseGate?.abortFlow(error);
-        control.readStream?.destroy(error);
-        control.remoteStream?.destroy(error);
+        destroyTransferStream(control.readStream, error);
+        destroyTransferStream(control.remoteStream, error);
     });
 
     batches.forEach((batch) => batch.client?.destroy());
@@ -2926,6 +2939,7 @@ export async function sendFilesWithSftp(
     let client: Client | undefined;
     let sftp: SFTPWrapper | undefined;
     let remoteDirectory: string | undefined;
+    let receiptWarning = false;
     const failedTaskIds = new Set<string>();
     const interruptedTaskIds = new Set<string>();
     let operationPhase: TransferErrorContext["phase"] = "connect";
@@ -3006,6 +3020,12 @@ export async function sendFilesWithSftp(
                         }
                 },
             );
+            try {
+                await reliability?.onUploadsFinished?.(transferSftp, transferRemoteDirectory);
+            } catch {
+                // 文件已经提交，回执写入失败不能触发重新上传。
+                receiptWarning = true;
+            }
         }
     } catch (error) {
         const classified = classifyTransferError(error, {
@@ -3070,6 +3090,7 @@ export async function sendFilesWithSftp(
         .map((control) => control.file.relativePath ?? control.file.name);
 
     return {
+        ...(receiptWarning ? { receiptWarning } : {}),
         ok: failedFiles.length === 0 && interruptedFiles.length === 0,
         taskIds: request.files.map((file) => file.id),
         ...(failedFiles.length > 0

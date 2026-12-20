@@ -1,43 +1,47 @@
 {
   "name": "transmit-desktop",
   "productName": "Transmit",
-  "version": "0.3.5",
+  "version": "0.6.0",
   "description": "A personal cross-platform SSH file transfer app.",
   "author": "joknem",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
-    "dev": "npm run build:electron && concurrently -k -n VITE,ELECTRON-TS,ELECTRON -c blue,yellow,green \"vite --host 127.0.0.1\" \"tsc -p electron/tsconfig.json --watch --preserveWatchOutput\" \"npm:dev:electron\"",
+    "dev": "npm run build:mobile && npm run build:electron && concurrently -k -n VITE,ELECTRON-TS,ELECTRON -c blue,yellow,green \"vite --host 127.0.0.1\" \"tsc -p electron/tsconfig.json --watch --preserveWatchOutput\" \"npm:dev:electron\"",
     "dev:electron": "wait-on http://127.0.0.1:5173 dist-electron/main.js && nodemon --watch dist-electron --ext js --delay 300ms --exec \"electron .\"",
     "dev:web": "vite --host 127.0.0.1",
     "test": "vitest run --environment=node",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build:electron": "tsc -p electron/tsconfig.json",
-    "build": "npm run typecheck && npm run build:electron && vite build",
+    "build:mobile": "vite build src/mobile --outDir ../../dist/mobile --emptyOutDir --base ./",
+    "build": "npm run typecheck && npm run build:electron && vite build && npm run build:mobile",
     "verify": "npm test && npm run build",
     "pack:win": "npm run verify && electron-builder --win --x64 --dir",
     "dist:win": "npm run verify && electron-builder --win nsis portable --x64",
-    "pack:mac": "npm run verify && electron-builder --mac --dir",
-    "dist:mac": "npm run verify && electron-builder --mac dmg zip",
+    "pack:mac": "npm run verify && electron-builder --mac --dir --config.directories.output=out",
+    "dist:mac": "npm run verify && electron-builder --mac dmg zip --config.directories.output=out",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
     "lucide-react": "^1.17.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
-    "ssh2": "^1.17.0"
+    "ssh2": "^1.17.0",
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^25.9.1",
     "@types/react": "^19.2.15",
     "@types/react-dom": "^19.2.3",
     "@types/ssh2": "^1.15.5",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.0.2",
     "concurrently": "^10.0.0",
     "electron": "^42.7.0",
     "electron-builder": "^26.15.7",
     "nodemon": "^3.1.14",
+    "qrcode.react": "^4.2.0",
     "typescript": "^6.0.3",
     "vite": "^8.0.14",
     "vitest": "^4.1.11",
@@ -47,11 +51,13 @@
     "appId": "dev.joknem.transmit",
     "productName": "Transmit",
     "asar": true,
+    "afterAllArtifactBuild": "./scripts/after-build.cjs",
     "directories": {
-      "output": "out",
+      "output": "out/${version}",
       "buildResources": "resources"
     },
     "files": [
+      "resources/icons/icon.png",
       "dist/**/*",
       "dist-electron/**/*",
       "package.json"

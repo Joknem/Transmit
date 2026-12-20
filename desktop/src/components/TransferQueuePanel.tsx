@@ -3,7 +3,6 @@ import {
     ChevronRight,
     FileText,
     Folder,
-    ShieldCheck,
 } from "lucide-react";
 import { useMemo } from "react";
 import {
@@ -15,8 +14,8 @@ import {
 import { formatSize } from "./FilePicker";
 import { TransferGroupItem } from "./TransferGroupItem";
 import { TransferItem, type TransferItemData } from "./TransferItem";
-import { JustawayAccent } from "./YorozuyaDecor";
-import type { TransferVerification } from "../../electron/ipc";
+
+
 
 type TransferQueuePanelProps = {
     transfers: TransferItemData[];
@@ -31,8 +30,6 @@ type TransferQueuePanelProps = {
     onCancel: (target: string | string[]) => void;
     onRemove: (target: string | string[]) => void;
     onOpenLocation: (path: string) => void;
-    verificationMode: TransferVerification;
-    onVerificationModeChange: (mode: TransferVerification) => void;
 };
 
 export function TransferQueuePanel({
@@ -48,8 +45,6 @@ export function TransferQueuePanel({
     onCancel,
     onRemove,
     onOpenLocation,
-    verificationMode,
-    onVerificationModeChange,
 }: TransferQueuePanelProps) {
     const entries = useMemo(
         () => createTransferQueueEntries(transfers),
@@ -119,6 +114,8 @@ export function TransferQueuePanel({
           ].join(" · ")
         : "";
 
+    if (!errorMessage && entries.every((entry) => entry.status === "complete" || entry.status === "canceled")) return null;
+
     return (
         <section
             className={`queue-section ${
@@ -148,28 +145,6 @@ export function TransferQueuePanel({
                             {completedEntries.length} / {entries.length}
                         </strong>
                     </span>
-                    <button
-                        className={`queue-verification-toggle ${
-                            verificationMode === "sha256" ? "is-active" : ""
-                        }`}
-                        type="button"
-                        aria-pressed={verificationMode === "sha256"}
-                        title={
-                            verificationMode === "sha256"
-                                ? "新任务将进行 SHA-256 完整性校验"
-                                : "新任务仅校验文件大小"
-                        }
-                        onClick={() =>
-                            onVerificationModeChange(
-                                verificationMode === "sha256"
-                                    ? "size"
-                                    : "sha256",
-                            )
-                        }
-                    >
-                        <ShieldCheck size={14} />
-                        {verificationMode === "sha256" ? "SHA-256" : "大小校验"}
-                    </button>
                 </div>
                 <button
                     type="button"
@@ -217,17 +192,7 @@ export function TransferQueuePanel({
                 </div>
             )}
 
-            {!isExpanded && !featuredEntry && (
-                <div className="queue-collapsed-empty">
-                    <JustawayAccent compact />
-                    <span className="queue-collapsed-empty-copy">
-                        <strong>今天还没有新的传输委托</strong>
-                        <small>添加文件后，点击上方设备即可开始</small>
-                    </span>
-                </div>
-            )}
-
-            {isExpanded && errorMessage && (
+            {errorMessage && (
                 <div className="transfer-queue-error" role="alert">
                     <span>{errorMessage}</span>
                     <button type="button" onClick={onDismissError}>
@@ -255,32 +220,6 @@ export function TransferQueuePanel({
                 </div>
             )}
 
-            {isExpanded &&
-                activeEntries.length === 0 &&
-                completedEntries.length > 0 && (
-                    <div className="transfer-list completed-only-list">
-                        <div className="completed-transfer-group">
-                            <button
-                                className="completed-transfer-toggle"
-                                type="button"
-                                onClick={onToggleCompleted}
-                            >
-                                <span>已完成 {completedEntries.length} 项</span>
-                                <strong>
-                                    {showCompleted ? "收起" : "查看记录"}
-                                </strong>
-                            </button>
-                            {showCompleted && completedEntries.map(renderEntry)}
-                        </div>
-                    </div>
-                )}
-
-            {isExpanded && entries.length === 0 && (
-                <div className="transfer-empty">
-                    <JustawayAccent compact />
-                    <span>今天还没有新的传输委托</span>
-                </div>
-            )}
         </section>
     );
 }

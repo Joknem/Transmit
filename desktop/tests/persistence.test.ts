@@ -309,6 +309,20 @@ describe("transfer history persistence", () => {
         await expectNoTemporaryFiles();
     });
 
+    it("preserves the resolved download path alongside legacy entries", async () => {
+        const received: TransferHistoryItem = {
+            ...historyItem,
+            direction: "receive",
+            id: "download",
+            taskId: "download",
+            destination: temporaryDirectory,
+            localFile: path.join(temporaryDirectory, "folder", "file (1).txt"),
+        };
+        await recordTransferHistory(historyItem);
+        await recordTransferHistory(received);
+        expect(await listTransferHistory()).toEqual(expect.arrayContaining([historyItem, received]));
+    });
+
     it("keeps the previous history if primary replacement fails", async () => {
         await recordTransferHistory(historyItem);
         const previousContent = await fs.readFile(

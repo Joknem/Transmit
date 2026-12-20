@@ -135,7 +135,7 @@ export function registerPeerHandlers(ops: PeerOperations) {
     async function sync(retryKey?: string): Promise<PeerSyncResult> {
         const settings = await getPeerSettings();
         if (!settings || ops.stopping()) return { deliveries: [] };
-        const { server } = await getPair(settings);
+        const { server, peer } = await getPair(settings);
         const messages: string[] = [];
         const batches = await listTransferJournalBatches();
         for (const batch of batches) {
@@ -205,7 +205,7 @@ export function registerPeerHandlers(ops: PeerOperations) {
                 );
                 const request: DownloadFilesRequest = {
                     ...endpoint,
-                    targetName: "云端收件箱",
+                    targetName: peer.name + "（云端中转）",
                     localDirectory,
                     files: prepared.files,
                     directories: prepared.directories,

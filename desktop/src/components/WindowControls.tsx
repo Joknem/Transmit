@@ -90,8 +90,8 @@ export function WindowControls() {
             <button
                 className="window-control window-control-close"
                 type="button"
-                aria-label="关闭窗口"
-                title="关闭"
+                aria-label="收起到托盘"
+                title="收起到托盘，保持后台运行"
                 onClick={close}
             >
                 <span className="window-control-glyph" aria-hidden="true" />
