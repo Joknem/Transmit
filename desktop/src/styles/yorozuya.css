@@ -626,6 +626,19 @@ body,
     gap: 8px;
 }
 
+.yorozuya-paper .queue-resume-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-right: 7px;
+    color: white;
+    background: var(--paper-action);
+}
+
+.yorozuya-paper .queue-resume-button:hover {
+    background: var(--paper-action-hover);
+}
+
 .yorozuya-paper .queue-toggle-button {
     display: inline-flex;
     align-items: center;

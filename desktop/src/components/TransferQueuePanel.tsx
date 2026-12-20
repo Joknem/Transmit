@@ -3,10 +3,12 @@ import {
     ChevronRight,
     FileText,
     Folder,
+    Play,
 } from "lucide-react";
 import { useMemo } from "react";
 import {
     createTransferQueueEntries,
+    getResumableTransferIds,
     isProcessingTransferStatus,
     selectFeaturedTransferEntry,
     type TransferQueueEntry,
@@ -67,6 +69,7 @@ export function TransferQueuePanel({
         0,
     );
     const featuredEntry = selectFeaturedTransferEntry(entries);
+    const resumeIds = getResumableTransferIds(transfers);
 
     const renderEntry = (entry: TransferQueueEntry) =>
         entry.kind === "folder" ? (
@@ -146,20 +149,33 @@ export function TransferQueuePanel({
                         </strong>
                     </span>
                 </div>
-                <button
-                    type="button"
-                    className="queue-toggle-button"
-                    onClick={onToggleExpanded}
-                    aria-label={isExpanded ? "收起传输队列" : "展开传输队列"}
-                    aria-expanded={isExpanded}
-                >
-                    <span>{isExpanded ? "收起" : "展开"}</span>
-                    {isExpanded ? (
-                        <ChevronDown size={15} />
-                    ) : (
-                        <ChevronRight size={15} />
+                <div className="queue-actions">
+                    {resumeIds.length > 0 && (
+                        <button
+                            type="button"
+                            className="queue-resume-button"
+                            title={`继续队列中已暂停和可恢复的 ${resumeIds.length} 个文件`}
+                            onClick={() => onResume(resumeIds)}
+                        >
+                            <Play size={14} aria-hidden="true" />
+                            全部续传（{resumeIds.length}）
+                        </button>
                     )}
-                </button>
+                    <button
+                        type="button"
+                        className="queue-toggle-button"
+                        onClick={onToggleExpanded}
+                        aria-label={isExpanded ? "收起传输队列" : "展开传输队列"}
+                        aria-expanded={isExpanded}
+                    >
+                        <span>{isExpanded ? "收起" : "展开"}</span>
+                        {isExpanded ? (
+                            <ChevronDown size={15} />
+                        ) : (
+                            <ChevronRight size={15} />
+                        )}
+                    </button>
+                </div>
             </div>
 
             {!isExpanded && featuredEntry && (

@@ -31,6 +31,7 @@ import { recipientStatus, selectRecipient, transferShortcut } from "./transfer-h
 import { SshImportPanel } from "./components/SshImportPanel";
 import type { TransferItemData } from "./components/TransferItem";
 import { TransferQueuePanel } from "./components/TransferQueuePanel";
+import { canResumeTransfer } from "./transfer-queue-model";
 import { FilePickerArea, formatSize } from "./components/FilePicker";
 import { WindowControls } from "./components/WindowControls";
 import { isClipboardPasteShortcut } from "./clipboard-paste";
@@ -612,7 +613,7 @@ function App() {
         return ensurePromise;
     }
 
-    async function filterIdentityReadyTransfers(transferIds: string[]) {
+    function groupTransfersByIdentity(transferIds: string[]) {
         const groupedIds = new Map<
             string,
             { ids: string[]; target: Pick<Device, "name" | "identityFile"> }
@@ -646,13 +647,7 @@ function App() {
             });
         }
 
-        const readyIds: string[] = [];
-        for (const group of groupedIds.values()) {
-            if (await ensureDeviceIdentity(group.target)) {
-                readyIds.push(...group.ids);
-            }
-        }
-        return readyIds;
+        return groupedIds.values();
     }
 
     useEffect(() => {
@@ -1298,144 +1293,89 @@ function App() {
             return;
         }
 
-        const transferIds = getTransferIds(target);
-        const allInterruptedIds = transferIds.filter(
-            (transferId) =>
-                transferSnapshotsRef.current.get(transferId)?.status ===
-                "interrupted",
-        );
-        const interruptedCandidates = allInterruptedIds.filter(
-            (transferId) =>
-                transferSnapshotsRef.current.get(transferId)?.retryable !==
-                    false &&
-                !recoveringTransferIdsRef.current.has(transferId) &&
-                !discardingTransferIdsRef.current.has(transferId),
-        );
-        const interruptedIdSet = new Set(allInterruptedIds);
-        const liveIds = transferIds.filter(
-            (transferId) =>
-                !interruptedIdSet.has(transferId) &&
-                !recoveringTransferIdsRef.current.has(transferId) &&
-                transferSnapshotsRef.current.get(transferId)?.status ===
-                    "paused",
-        );
+        const liveIds: string[] = [];
+        const interruptedIds: string[] = [];
+        for (const id of getTransferIds(target)) {
+            const transfer = transferSnapshotsRef.current.get(id);
+            if (
+                !transfer || !canResumeTransfer(transfer) ||
+                recoveringTransferIdsRef.current.has(id) ||
+                discardingTransferIdsRef.current.has(id)
+            ) {
+                continue;
+            }
+            if (transfer.status === "paused") liveIds.push(id);
+            else interruptedIds.push(id);
+        }
+
+        const ids = [...liveIds, ...interruptedIds];
+        if (!ids.length) return;
         setTransferQueueError(null);
         setShowQueue(true);
+
+        // 检查私钥前就标记整批任务，避免连续点击时重复提交。
+        const attempt = Symbol("transfer-recovery");
+        for (const id of ids) recoveringTransferIdsRef.current.set(id, attempt);
+        setTransfersRecovering(ids, true);
+
+        const pending = (groupIds: string[]) => groupIds.filter(
+            (id) => recoveringTransferIdsRef.current.get(id) === attempt,
+        );
+        function release(groupIds: string[]) {
+            const remaining = pending(groupIds);
+            for (const id of remaining) recoveringTransferIdsRef.current.delete(id);
+            setTransfersRecovering(remaining, false);
+        }
 
         const operations: Promise<string | null>[] = [];
         if (liveIds.length > 0) {
             operations.push(
-                transmit
-                    .resumeTransfer(createTransferControlRequest(liveIds))
-                    .then((response) =>
-                        response.ok
-                            ? null
-                            : (response.message ?? "继续传输失败"),
-                    )
+                transmit.resumeTransfer({ ids: liveIds })
+                    .then((response) => response.ok ? null : (response.message ?? "继续传输失败"))
                     .catch((error) => {
                         console.log("继续传输失败", error);
                         return "继续传输失败";
-                }),
+                    })
+                    .finally(() => release(liveIds)),
             );
         }
 
-        const interruptedIds = await filterIdentityReadyTransfers(
-            interruptedCandidates,
-        );
-
-        if (interruptedIds.length > 0) {
-            const recoveryAttempt = Symbol("transfer-recovery");
-            interruptedIds.forEach((transferId) =>
-                recoveringTransferIdsRef.current.set(
-                    transferId,
-                    recoveryAttempt,
-                ),
-            );
-            setTransfersRecovering(interruptedIds, true);
+        // 先逐个确认私钥，再按私钥分组提交，避免解锁弹窗互相覆盖。
+        const readyGroups = [];
+        for (const group of groupTransfersByIdentity(interruptedIds)) {
+            if (await ensureDeviceIdentity(group.target)) readyGroups.push(group);
+            else release(group.ids);
+        }
+        for (const group of readyGroups) {
+            const readyIds = pending(group.ids);
+            if (!readyIds.length) continue;
             operations.push(
-                transmit
-                    .recoverTransfers({ ids: interruptedIds })
+                transmit.recoverTransfers({ ids: readyIds })
                     .then(async (response) => {
-                        let recoveryResponse = response;
                         if (
-                            !recoveryResponse.ok &&
-                            recoveryResponse.errorCode ===
-                                "PRIVATE_KEY_PASSPHRASE_REQUIRED" &&
-                            recoveryResponse.identityFile
+                            !response.ok &&
+                            response.errorCode === "PRIVATE_KEY_PASSPHRASE_REQUIRED" &&
+                            response.identityFile
                         ) {
-                            setTransfersIdentityFile(
-                                interruptedIds,
-                                recoveryResponse.identityFile,
-                            );
-                            const targetName =
-                                transferSnapshotsRef.current.get(
-                                    interruptedIds[0],
-                                )?.targetName ?? "远程设备";
+                            const retryIds = pending(readyIds);
+                            if (!retryIds.length) return response.message ?? "恢复传输失败";
+                            setTransfersIdentityFile(retryIds, response.identityFile);
                             const unlocked = await requestIdentityUnlock({
-                                identityFile: recoveryResponse.identityFile,
-                                targetName,
+                                identityFile: response.identityFile,
+                                targetName: group.target.name,
                             });
-                            if (!unlocked) {
-                                return null;
-                            }
-                            recoveryResponse =
-                                await transmit.recoverTransfers({
-                                    ids: interruptedIds,
-                                });
+                            if (!unlocked) return null;
+                            const remaining = pending(retryIds);
+                            if (!remaining.length) return null;
+                            response = await transmit.recoverTransfers({ ids: remaining });
                         }
-                        if (recoveryResponse.ok) {
-                            return null;
-                        }
-                        const stalledIds = interruptedIds.filter(
-                            (transferId) =>
-                                recoveringTransferIdsRef.current.get(
-                                    transferId,
-                                ) === recoveryAttempt &&
-                                transferSnapshotsRef.current.get(transferId)
-                                    ?.status === "interrupted",
-                        );
-                        stalledIds.forEach((transferId) =>
-                            recoveringTransferIdsRef.current.delete(
-                                transferId,
-                            ),
-                        );
-                        setTransfersRecovering(stalledIds, false);
-                        return (
-                            recoveryResponse.message ?? "恢复传输失败"
-                        );
+                        return response.ok ? null : (response.message ?? "恢复传输失败");
                     })
                     .catch((error) => {
                         console.log("恢复传输失败", error);
-                        const stalledIds = interruptedIds.filter(
-                            (transferId) =>
-                                recoveringTransferIdsRef.current.get(
-                                    transferId,
-                                ) === recoveryAttempt &&
-                                transferSnapshotsRef.current.get(transferId)
-                                    ?.status === "interrupted",
-                        );
-                        stalledIds.forEach((transferId) =>
-                            recoveringTransferIdsRef.current.delete(
-                                transferId,
-                            ),
-                        );
-                        setTransfersRecovering(stalledIds, false);
                         return "恢复传输失败";
                     })
-                    .finally(() => {
-                        const pendingIds = interruptedIds.filter(
-                            (transferId) =>
-                                recoveringTransferIdsRef.current.get(
-                                    transferId,
-                                ) === recoveryAttempt,
-                        );
-                        pendingIds.forEach((transferId) =>
-                            recoveringTransferIdsRef.current.delete(
-                                transferId,
-                            ),
-                        );
-                        setTransfersRecovering(pendingIds, false);
-                    }),
+                    .finally(() => release(group.ids)),
             );
         }
 

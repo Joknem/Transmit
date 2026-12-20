@@ -70,6 +70,17 @@ const cancelableStatuses = new Set<TransferStatus>([
     "verifying",
 ]);
 
+export function canResumeTransfer(transfer: TransferItemData) {
+    return !transfer.isRecovering && !transfer.isDiscarding && (
+        transfer.status === "paused" ||
+        (transfer.status === "interrupted" && transfer.retryable !== false)
+    );
+}
+
+export function getResumableTransferIds(transfers: TransferItemData[]) {
+    return transfers.filter(canResumeTransfer).map((transfer) => transfer.id);
+}
+
 export function getTransferGroupActions(
     children: TransferItemData[],
 ): TransferGroupActions {
@@ -98,14 +109,7 @@ export function getTransferGroupActions(
         .map((child) => child.id);
     const resumeIds = hasActiveChild
         ? []
-        : children
-              .filter(
-                  (child) =>
-                      child.status === "paused" ||
-                      (child.status === "interrupted" &&
-                          child.retryable !== false),
-              )
-              .map((child) => child.id);
+        : getResumableTransferIds(children);
     const cancelIds = children
         .filter((child) => cancelableStatuses.has(child.status))
         .map((child) => child.id);

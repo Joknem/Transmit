@@ -140,7 +140,7 @@ button {
     display: none;
 }
 
-.workspace > .queue-section.is-collapsed .queue-toggle-button {
+.workspace > .queue-section.is-collapsed .queue-actions {
     grid-column: 3;
 }
 
@@ -1544,6 +1544,14 @@ h2 {
     background: #3b82f6;
 }
 
+.queue-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+}
+
+.queue-resume-button,
 .queue-toggle-button {
     border: 0;
     border-radius: 10px;
