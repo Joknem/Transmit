@@ -116,39 +116,29 @@
 .preference input[role="switch"]:checked::after { transform: translateX(16px); }
 
 .settings-group .record-shortcut {
-    height: 37px;
+    height: var(--control-height);
     padding: 0 9px;
     gap: 4px;
     background: #f7f6f1;
     color: var(--paper-action);
 }
-.record-shortcut kbd { margin: 0; font-size: 12px; line-height: 21px; min-width: 24px; }
+.record-shortcut kbd {
+    min-width: 24px;
+    margin: 0;
+    padding: 0 5px;
+    font: 550 12px/21px var(--font-ui);
+    border: 1px solid var(--outline);
+    border-radius: 5px;
+    background: var(--surface);
+    box-shadow: 0 1px 0 var(--outline);
+    text-align: center;
+}
 .record-shortcut svg { margin-left: 5px; }
 .settings-group .record-shortcut[aria-pressed="true"] {
     border-color: var(--paper-action);
     background: var(--paper-action-soft);
 }
-.verification {
-    display: flex;
-    gap: 3px;
-    padding: 3px;
-    border-radius: 10px;
-    background: #f1f0eb;
-}
-.settings-group .verification button {
-    height: 30px;
-    min-width: 84px;
-    border: 0;
-    border-radius: 8px;
-    color: var(--ink-muted);
-    background: transparent;
-    box-shadow: none;
-}
-.settings-group .verification button[aria-pressed="true"] {
-    color: #245481;
-    background: white;
-    box-shadow: 0 1px 4px #47423224;
-}
+.settings-group .verification button { min-width: 84px; }
 .settings-footer { padding-inline: 4px; color: var(--ink-faint); font-size: 12px; }
 .settings-footer button { background: transparent; box-shadow: none; border-color: transparent; }
 .settings-footer button:hover { color: var(--paper-danger); background: #fcecea; }
@@ -161,3 +151,9 @@
     .preference input[role="switch"]::after { display: none; }
     .verification button[aria-pressed="true"] { outline: 2px solid Highlight; }
 }
+
+.setting-copy small, .inbox-path > span, .peer-inbox li > span { min-width: 0; overflow-wrap: anywhere; }
+.settings-group .preference :is(button, select, .setting-icon, .verification) { flex: none; }
+.settings-group .preference { gap: 10px; }
+.settings-group .preference input[role="switch"]:enabled:hover { box-shadow: var(--focus-halo); }
+.settings-group.manage-list button:focus-visible { outline-offset: -3px; }

@@ -114,8 +114,7 @@ export function PeerInbox({ model, devices, ensureIdentity, history }: Props) {
                 </summary>
                 <div className="peer-config">
                     <p>
-                        先在设置页添加并信任对方电脑和中转服务器。两台电脑使用同一中转目录，本机编号分别选择
-                        A 和 B。中转服务器可以读取暂存文件。
+                        两台电脑分别选 A、B，共用同一中转目录。仅列出已信任的设备，中转服务器可读取暂存文件。
                     </p>
                     <div className="peer-fields">
                         <label>
@@ -130,7 +129,7 @@ export function PeerInbox({ model, devices, ensureIdentity, history }: Props) {
                         </label>
                         <label>
                             对方电脑
-                            <select value={peer} onChange={(e) => setPeer(e.target.value)}>
+                            <select title={trusted.find(item => item.id === peer)?.name} value={peer} onChange={(e) => setPeer(e.target.value)}>
                                 <option value="">选择设备</option>
                                 {trusted
                                     .filter((d) => d.id !== server)
@@ -143,7 +142,7 @@ export function PeerInbox({ model, devices, ensureIdentity, history }: Props) {
                         </label>
                         <label>
                             中转服务器
-                            <select value={server} onChange={(e) => setServer(e.target.value)}>
+                            <select title={trusted.find(item => item.id === server)?.name} value={server} onChange={(e) => setServer(e.target.value)}>
                                 <option value="">选择设备</option>
                                 {trusted
                                     .filter((d) => d.id !== peer)

@@ -1,3 +1,4 @@
+import { usePanelFocus } from "./usePanelFocus";
 import { KeyRound, Server, X } from "lucide-react";
 import type { Device } from "../types";
 
@@ -14,15 +15,18 @@ export function SshImportPanel({
     onClose,
     onSelect,
 }: SshImportPanelProps) {
+    const panelFocus = usePanelFocus(onClose);
     return (
         <div className="target-config-layer" role="presentation">
             <button
                 className="target-config-backdrop"
+                tabIndex={-1}
                 type="button"
                 aria-label="关闭 SSH 导入面板"
                 onClick={onClose}
             />
             <aside
+                {...panelFocus}
                 className="target-config-panel ssh-import-panel"
                 role="dialog"
                 aria-modal="true"
@@ -30,8 +34,8 @@ export function SshImportPanel({
             >
                 <header className="target-config-header">
                     <div>
-                        <span>一次性读取 ~/.ssh/config</span>
-                        <h2 id="ssh-import-title">选择要导入的设备</h2>
+                        <h2 id="ssh-import-title">从 SSH 导入</h2>
+                        <span>~/.ssh/config</span>
                     </div>
                     <button
                         className="icon-button"
@@ -43,14 +47,11 @@ export function SshImportPanel({
                     </button>
                 </header>
 
-                <p className="target-config-notice">
-                    导入后设备会写入 Transmit 的 JSON 配置。以后查看、编辑和删除设备都不会再次读取 SSH 配置。
-                </p>
-
                 <div className="ssh-candidate-list">
                     {candidates.map((device) => (
                         <button
                             className="ssh-candidate-item"
+                            title={device.detail}
                             type="button"
                             key={device.id}
                             onClick={() => onSelect(device)}
@@ -80,15 +81,6 @@ export function SshImportPanel({
                     <p className="target-config-error">{errorMessage}</p>
                 )}
 
-                <footer className="target-config-actions">
-                    <button
-                        className="secondary-button"
-                        type="button"
-                        onClick={onClose}
-                    >
-                        关闭
-                    </button>
-                </footer>
             </aside>
         </div>
     );

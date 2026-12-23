@@ -1,3 +1,4 @@
+import type { NotifyReceived } from "./receive-notice.js";
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import os from "node:os";
 import path from "node:path";
@@ -9,14 +10,12 @@ import { recordDirectHistory } from "./transfer-history.js";
 
 export function registerPhoneTransfer(ops: {
     stopping: () => boolean;
-    notify: (count: number) => void;
+    notify: NotifyReceived;
     track: <T>(fn: () => Promise<T>) => Promise<T>;
 }) {
     const lock = new AsyncMutex();
     let receiver: PhoneReceiver | undefined;
     let folder: string | undefined;
-    let noticeTimer: NodeJS.Timeout | undefined;
-    let received = 0;
     let state: PhoneState = { phase: "stopped", folder: "", networks: [], completed: 0 };
 
     async function stop() {
@@ -66,13 +65,7 @@ export function registerPhoneTransfer(ops: {
                     window.webContents.send("phone:status", status);
             },
             save: async (item) => {
-                await recordDirectHistory([item]);
-                received++;
-                clearTimeout(noticeTimer);
-                noticeTimer = setTimeout(() => {
-                    if (!ops.stopping()) ops.notify(received);
-                    received = 0;
-                }, 600);
+                await recordDirectHistory([item], ops.notify);
             },
         });
         try {

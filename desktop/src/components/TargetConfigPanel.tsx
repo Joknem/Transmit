@@ -1,3 +1,4 @@
+import { usePanelFocus } from "./usePanelFocus";
 import { useEffect, useRef, useState } from "react";
 import {
     Check,
@@ -724,16 +725,8 @@ export function TargetConfigPanel({
     }
 
     const currentError = localError ?? errorMessage;
-    const panelTitle = {
-        create: "添加远程设备",
-        edit: device?.name ?? "编辑远程设备",
-        import: device?.name ?? "导入 SSH 设备",
-    }[mode];
-    const panelEyebrow = {
-        create: "手动设备",
-        edit: "目标配置",
-        import: "从 SSH 配置导入",
-    }[mode];
+    const panelFocus = usePanelFocus(onClose, isOperationBusy);
+    const panelTitle = { create: "添加设备", edit: "编辑设备", import: "导入 SSH 设备" }[mode];
     const saveText = mode === "create" ? "添加设备" : "保存";
     const authStatusText: Record<AuthViewStatus, string> = {
         idle: "未验证",
@@ -752,22 +745,21 @@ export function TargetConfigPanel({
         <div className="target-config-layer" role="presentation">
             <button
                 className="target-config-backdrop"
+                tabIndex={-1}
                 type="button"
                 aria-label="关闭配置面板"
                 onClick={onClose}
                 disabled={isOperationBusy}
             />
             <aside
+                {...panelFocus}
                 className="target-config-panel"
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="target-config-title"
             >
                 <header className="target-config-header">
-                    <div>
-                        <span>{panelEyebrow}</span>
-                        <h2 id="target-config-title">{panelTitle}</h2>
-                    </div>
+                    <h2 id="target-config-title">{panelTitle}</h2>
                     <button
                         className="icon-button"
                         type="button"
@@ -779,32 +771,43 @@ export function TargetConfigPanel({
                     </button>
                 </header>
 
-                {mode === "import" && (
-                    <p className="target-config-notice">
-                        已读取 SSH config。确认连接后保存为独立设备。
-                    </p>
-                )}
-                {mode === "edit" && device?.source === "ssh-import" && (
-                    <p className="target-origin-note">
-                        导入自 SSH 配置 · 已独立保存
-                    </p>
-                )}
-
                 <div className="target-config-body">
-                    <label className="config-field">
-                        <span>设备名称</span>
-                        <input
-                            value={form.name}
-                            onChange={(event) =>
-                                updateForm("name", event.target.value)
-                            }
-                            placeholder="例如 办公电脑、家庭 NAS"
-                        />
-                    </label>
+                    <div className="config-field-row name-row">
+                        <label className="config-field">
+                            <span>设备名称</span>
+                            <input
+                                value={form.name}
+                                disabled={isOperationBusy}
+                                onChange={(event) =>
+                                    updateForm("name", event.target.value)
+                                }
+                                placeholder="例如 办公电脑、家庭 NAS"
+                            />
+                        </label>
+                        <label className="config-field">
+                            <span>设备类型</span>
+                            <select
+                                value={form.type}
+                                disabled={isOperationBusy}
+                                onChange={(event) =>
+                                    updateForm(
+                                        "type",
+                                        event.target.value as TargetType,
+                                    )
+                                }
+                            >
+                                {targetTypeOptions.map((option) => (
+                                    <option key={option.value} value={option.value}>
+                                        {option.label}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                    </div>
 
                     <div className="config-field-row host-row">
                         <label className="config-field">
-                            <span>Host</span>
+                            <span>主机地址</span>
                             <input
                                 value={form.host}
                                 onChange={(event) =>
@@ -929,6 +932,7 @@ export function TargetConfigPanel({
                                         : "ssh-auth-toggle"
                                 }
                                 type="button"
+                                aria-expanded={showAuthDetails}
                                 aria-label={
                                     showAuthDetails
                                         ? "收起 SSH 鉴权详情"
@@ -1106,29 +1110,10 @@ export function TargetConfigPanel({
                         </div>
                         )}
                     </section>
-
-                    <label className="config-field compact-field">
-                        <span>设备类型</span>
-                        <select
-                            value={form.type}
-                            onChange={(event) =>
-                                updateForm(
-                                    "type",
-                                    event.target.value as TargetType,
-                                )
-                            }
-                        >
-                            {targetTypeOptions.map((option) => (
-                                <option key={option.value} value={option.value}>
-                                    {option.label}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
                 </div>
 
                 {currentError && (
-                    <p className="target-config-error">{currentError}</p>
+                    <p className="target-config-error" role="alert">{currentError}</p>
                 )}
 
                 <footer className="target-config-actions">

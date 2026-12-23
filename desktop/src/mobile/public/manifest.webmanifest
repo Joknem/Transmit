@@ -1,0 +1,16 @@
+{
+    "id": "/",
+    "name": "万事屋 · 手机快传",
+    "short_name": "万事屋",
+    "description": "在手机和已绑定的电脑之间收发照片、视频和文件。",
+    "lang": "zh-CN",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#f8f6f0",
+    "theme_color": "#f8f6f0",
+    "icons": [
+        { "src": "/assets/transmit-v1-192.png", "sizes": "192x192", "type": "image/png" },
+        { "src": "/assets/transmit-v1-512.png", "sizes": "512x512", "type": "image/png" }
+    ]
+}

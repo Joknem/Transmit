@@ -67,7 +67,7 @@ export function DirectInbox({ model, devices }: {
                         ? "每台设备使用独立目录，对方的上传路径需指向对应目录"
                         : "请先添加设备并确认主机指纹"}</small>
                 </div>
-                <select aria-label="直传来源设备" value={selected} disabled={busy || !trusted.length}
+                <select aria-label="直传来源设备" title={trusted.find(item => item.id === selected)?.name} value={selected} disabled={busy || !trusted.length}
                     onChange={(event) => setChoice(event.target.value)}>
                     <option value="" disabled>选择设备</option>
                     {trusted.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}

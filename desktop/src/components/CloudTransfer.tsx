@@ -64,7 +64,7 @@ export function CloudTransfer({ onClose, onLocal }: { onClose: () => void; onLoc
             </header>
             <div className="phone-tabs">
                 <button aria-pressed="true">云端 · 支持流量</button>
-                <button onClick={onLocal}>局域网直传</button>
+                <button aria-pressed="false" onClick={onLocal}>局域网直传</button>
             </div>
             {!state && !error && <p>正在读取云端设置…</p>}
             {state && !state.enrolled && (
@@ -83,13 +83,13 @@ export function CloudTransfer({ onClose, onLocal }: { onClose: () => void; onLoc
             {state?.enrolled && <>
                 <div className="cloud-line">
                     <Laptop size={17} /><strong>{state.name || "本机"}</strong>
-                    <small>{state.online ? "云端在线" : "等待连接"}</small>
-                    <button disabled={busy} aria-label="刷新云端状态" onClick={() => void act({ type: "sync" })}><RefreshCw size={14} /></button>
+                    <small className={state.online ? "connected" : ""}>{state.online ? "云端在线" : "等待连接"}</small>
+                    <button disabled={busy} title="刷新云端状态" aria-label="刷新云端状态" onClick={() => void act({ type: "sync" })}><RefreshCw size={14} /></button>
                 </div>
                 {pending && <div className="phone-center">
                     <Smartphone size={26} />
                     <strong>{pending.name} 请求绑定</strong>
-                    <p>请核对手机确认码。允许后，这台手机可随时发来文件。</p>
+                    <p>核对手机确认码后允许双向传输。</p>
                     <b>{pending.code}</b>
                     <div className="phone-actions">
                         <button disabled={busy} onClick={() => void act({ type: "remove", id: pending.id })}>拒绝</button>
@@ -101,7 +101,7 @@ export function CloudTransfer({ onClose, onLocal }: { onClose: () => void; onLoc
                     <QRCodeSVG value={state.url} size={186} marginSize={4} level="M" fgColor="#172b40" title="手机扫码绑定" />
                     <div>
                         <strong>手机扫码绑定</strong>
-                        <p>手机可用 4G、5G 或 Wi-Fi。建议使用系统浏览器扫码，绑定后收藏此网页。</p>
+                        <p>用手机浏览器扫码，支持移动网络。</p>
                         <small>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")} 后失效</small>
                         {paired.length > 0 && <button disabled={busy} onClick={() => void act({ type: "cancel" })}>取消添加</button>}
                     </div>
@@ -109,17 +109,18 @@ export function CloudTransfer({ onClose, onLocal }: { onClose: () => void; onLoc
                 {!pending && (!state.url || seconds <= 0) && <>
                     {paired.map(phone => (
                         <div className="cloud-line cloud-phone" key={phone.id}>
-                            <CircleCheck size={17} /><strong>{phone.name}</strong><small>已绑定</small>
+                            <CircleCheck size={17} /><strong title={phone.name}>{phone.name}</strong><small>已绑定</small>
                             {remove === phone.id ? <>
+                                <small>将删除待领取文件</small>
                                 <button onClick={() => setRemove("")}>取消</button>
-                                <button disabled={busy} onClick={() => void act({ type: "remove", id: phone.id })}>确认解绑</button>
+                                <button className="danger" disabled={busy} onClick={() => void act({ type: "remove", id: phone.id })}>确认解绑</button>
                             </> : <button onClick={() => setRemove(phone.id)}>解绑</button>}
                         </div>
                     ))}
                     <button className="add-cloud-phone" disabled={busy} onClick={() => void act({ type: "invite" })}>
                         <Plus size={15} />{busy ? "正在连接…" : paired.length ? "绑定其他手机" : "生成绑定二维码"}
                     </button>
-                    {paired.length > 0 && <p>在手机浏览器打开 <strong>{state.origin}</strong> 即可发送，无需再次扫码。</p>}
+                    {paired.length > 0 && <p className="cloud-address">手机端<strong>{state.origin}</strong></p>}
                 </>}
                 {file && <div className="phone-center">
                     <span className="phone-filename">{file.name}</span>

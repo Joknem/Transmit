@@ -3,7 +3,10 @@ export type CloudAction =
     | { type: "register"; invitation: string }
     | { type: "remove" | "approve"; id: string; code?: string };
 
+export type PhoneSendRequest = { phone: string; ids: string[] };
+
 export type CloudStatus = {
+    receipts?: number;
     enrolled: boolean;
     origin?: string;
     name: string;
@@ -133,7 +136,7 @@ export type PickFilesRequest = {
     location?: FilePickerLocation;
 };
 
-export type CaptureClipboardImageResponse =
+export type CaptureClipboardResponse =
     | { ok: true; file: PickedFilePayload; preview?: string }
     | { ok: false; message: string };
 
@@ -212,8 +215,13 @@ export type BrowseRemoteDirectoryRequest = {
     path?: string;
 };
 
+export type RemotePreviewResponse =
+    | { ok: true; mime: string; bytes: Uint8Array; truncated: boolean }
+    | { ok: false; message: string };
+
 export type BrowseRemoteDirectoryResponse = {
     ok: boolean;
+    homePath?: string;
     currentPath?: string;
     parentPath?: string;
     entries: RemoteDirectoryEntry[];
@@ -327,6 +335,8 @@ export type DiscardRecoverableTransfersRequest = RecoverTransfersRequest;
 
 export type TransferHistoryStatus = "complete" | "failed" | "canceled";
 
+export type HistoryFocus = { id: string };
+
 export type TransferHistoryItem = {
     id: string;
     taskId: string;
@@ -341,10 +351,20 @@ export type TransferHistoryItem = {
     localFile?: string;
     folderCount?: number;
     missing?: boolean;
+    unavailable?: boolean;
     status: TransferHistoryStatus;
     errorMessage?: string;
     startedAt: string;
     finishedAt: string;
+};
+
+export type InboxAction = "status" | "choose" | "stop" | "scan";
+export type InboxReport = {
+    folder: string;
+    added?: number;
+    moved?: number;
+    skipped?: number;
+    error?: string;
 };
 
 export type ClearTransferHistoryResponse = {
@@ -485,3 +505,6 @@ export type PrepareRemoteDestinationResponse = {
 export function canOpenDownload(file: string) {
     return /\.(pdf|png|jpe?g|webp|gif|txt|mp3|mp4|mov|wav)$/i.test(file);
 }
+
+export type QuickLayout = { rows: number; extra: number; modal: boolean };
+export type TaskProgress = { value: number; mode: "none" | "normal" | "paused" | "error" | "indeterminate" };

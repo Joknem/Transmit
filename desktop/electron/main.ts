@@ -2,13 +2,15 @@ import {
     app,
     BrowserWindow,
     Notification,
+    nativeImage,
     clipboard,
     dialog,
     ipcMain,
     shell,
     type MessageBoxOptions,
 } from "electron";
-import { canOpenDownload } from "./ipc.js";
+import { accessDownload, isPathStrictlyWithin } from "./download-access.js";
+import { collectPhoneNotices, receiptActivation, receiptToast, receiveNotice, type ReceiveTarget } from "./receive-notice.js";
 import { attachQuickWindow, restoreWindow } from "./quick-window.js";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -18,13 +20,16 @@ import net from "node:net";
 import { publishDirectReceipt } from "./direct-inbox.js";
 import { registerCloud } from "./cloud-service.js";
 import { registerPhoneTransfer } from "./phone-service.js";
+import { registerInbox } from "./inbox-service.js";
+import { normalizeLocation as normalizePathForComparison, observe } from "./inbox-files.js";
 import { registerDirectInbox } from "./direct-service.js";
 import { registerPeerHandlers } from "./peer-service.js";
 import { finishRelayDelivery } from "./peer-relay.js";
-import { AsyncMutex } from "./transfer-scheduler.js";
+import { AsyncMutex, processTransferScheduler } from "./transfer-scheduler.js";
 import os from "node:os";
 import {
     captureClipboardImage,
+    captureClipboardText,
     cleanupClipboardImageCache,
 } from "./clipboard-image-cache.js";
 import {
@@ -45,7 +50,8 @@ import {
 import type {
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
-    CaptureClipboardImageResponse,
+    RemotePreviewResponse,
+    CaptureClipboardResponse,
     ClearTransferHistoryResponse,
     CreateTargetRequest,
     CreateTargetResponse,
@@ -111,6 +117,7 @@ import {
 } from "./ssh-config.js";
 import {
     browseRemoteDirectory,
+    previewRemoteFile,
     cancelTransfer,
     downloadFilesWithSftp,
     interruptActiveTransfers,
@@ -124,9 +131,8 @@ import {
     type TransferReliabilityOptions,
 } from "./transfer.js";
 import {
-    clearTransferHistory,
+    historyItem, historyWithAvailability, relinkDownload,
     flushTransferHistory,
-    listTransferHistory,
     recordTransferHistory,
 } from "./transfer-history.js";
 import {
@@ -150,9 +156,13 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const devServerUrl = "http://127.0.0.1:5173";
 
+const windowsId = "dev.joknem.transmit";
+const toastClass = "5004b047-46c8-431e-a9e4-31b5e476d0c0";
+
 app.setName("Transmit");
 if (process.platform === "win32") {
-    app.setAppUserModelId("dev.joknem.transmit");
+    app.setAppUserModelId(windowsId);
+    app.setToastActivatorCLSID(toastClass);
 }
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -160,7 +170,7 @@ let activeTransferOperations = 0;
 const activeTransferPromises = new Set<Promise<unknown>>();
 const activeSshOperationPromises = new Set<Promise<unknown>>();
 const activeClipboardOperationPromises = new Set<Promise<unknown>>();
-let isCapturingClipboardImage = false;
+let isCapturingClipboard = false;
 let allowExitWithActiveTransfers = false;
 let isPreparingToExit = false;
 let exitPreparationPromise: Promise<void> | undefined;
@@ -698,7 +708,7 @@ ipcMain.handle("files:pick", async (
         return [];
     }
 
-    return Promise.all(
+    return cloud.uploads.remember(await Promise.all(
         result.filePaths.map(async (filePath): Promise<PickedFilePayload> => {
             const stat = await fs.stat(filePath);
             return {
@@ -709,20 +719,26 @@ ipcMain.handle("files:pick", async (
                 modifiedAt: stat.mtime.toISOString(),
             };
         }),
-    );
+    ));
+});
+
+ipcMain.handle("clipboard:copy-text", (event, value: unknown) => {
+    if (!BrowserWindow.fromWebContents(event.sender) || typeof value !== "string" || value.length > 32768) return false;
+    clipboard.writeText(value);
+    return true;
 });
 
 ipcMain.handle(
-    "clipboard:capture-image",
-    async (): Promise<CaptureClipboardImageResponse> => {
+    "clipboard:capture",
+    async (): Promise<CaptureClipboardResponse> => {
         if (isPreparingToExit) {
             return { ok: false, message: "应用正在退出" };
         }
-        if (isCapturingClipboardImage) {
-            return { ok: false, message: "正在处理上一张剪贴板图片" };
+        if (isCapturingClipboard) {
+            return { ok: false, message: "正在处理上一份剪贴板内容" };
         }
 
-        isCapturingClipboardImage = true;
+        isCapturingClipboard = true;
         try {
             return await trackClipboardOperation(async () => {
                 if (isPreparingToExit) {
@@ -730,7 +746,13 @@ ipcMain.handle(
                 }
                 try {
                     const image = clipboard.readImage();
+                    if (image.isEmpty()) {
+                        const file = await captureClipboardText(clipboard.readText(), app.getPath("userData"));
+                        cloud.uploads.remember([file]);
+                        return { ok: true, file };
+                    }
                     const file = await captureClipboardImage(image, app.getPath("userData"));
+                    cloud.uploads.remember([file]);
                     const { width, height } = image.getSize();
                     const preview = image.resize(width >= height ? { width: 80 } : { height: 80 });
                     return { ok: true, file, preview: preview.toDataURL() };
@@ -738,7 +760,7 @@ ipcMain.handle(
                     reportDiagnostic(
                         "warn",
                         "clipboard",
-                        "image-capture-failed",
+                        "capture-failed",
                         { error },
                     );
                     const safeMessage =
@@ -747,22 +769,26 @@ ipcMain.handle(
                             error.message,
                         )
                             ? error.message
-                            : "无法保存剪贴板图片";
+                            : "无法保存剪贴板内容";
                     return { ok: false, message: safeMessage };
                 }
             });
         } finally {
-            isCapturingClipboardImage = false;
+            isCapturingClipboard = false;
         }
     },
 );
 
 ipcMain.handle(
     "files:inspect-dropped",
-    (
+    async (
         _event,
         request: InspectDroppedPathsRequest,
-    ): Promise<InspectDroppedPathsResponse> => inspectDroppedPaths(request),
+    ): Promise<InspectDroppedPathsResponse> => {
+        const response = await inspectDroppedPaths(request);
+        if (response.ok) cloud.uploads.remember([...response.directFiles, ...response.folderFiles]);
+        return response;
+    },
 );
 
 ipcMain.handle(
@@ -1015,6 +1041,7 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
     const startedAt = options.startedAt ?? new Date().toISOString();
     let writeQueue: Promise<void> = Promise.resolve();
     let writeFailed = false;
+    const received: TransferHistoryItem[] = [];
     const filesById = new Map(
         options.files.map((file) => [file.id, file] as const),
     );
@@ -1190,7 +1217,7 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
                             );
                         }
                     }
-                    await recordTransferHistory({
+                    const item: TransferHistoryItem = {
                         id: crypto.randomUUID(),
                         taskId: update.id,
                         direction: options.direction,
@@ -1212,7 +1239,9 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
                             : {}),
                         startedAt,
                         finishedAt,
-                    });
+                    };
+                    await recordTransferHistory(item);
+                    if (item.direction === "receive" && item.status === "complete") received.push(item);
                     if (options.batchId) {
                         const updated = await updateTransferJournalTask(
                             options.batchId,
@@ -1231,6 +1260,7 @@ function createHistoryEmitter(options: HistoryEmitterOptions) {
             flushPendingJournalUpdates();
             await writeQueue;
         },
+        received,
         hasWriteFailure: () => writeFailed,
     };
 }
@@ -1370,18 +1400,21 @@ async function finalizeRelayBatch(id: string) {
     });
 }
 
+const notifyPhone = collectPhoneNotices(notifyReceived);
 const cloud = registerCloud({
+    progress: sendTransferUpdate,
     stopping: () => isPreparingToExit,
     track: trackActiveTransfer,
-    notify: notifyReceived,
+    notify: notifyPhone,
 });
 
 const stopPhoneTransfer = registerPhoneTransfer({
     stopping: () => isPreparingToExit,
     track: trackActiveTransfer,
-    notify: notifyReceived,
+    notify: notifyPhone,
 });
 
+const inbox = registerInbox(() => isPreparingToExit);
 const startDirectInbox = registerDirectInbox({
     stopping: () => isPreparingToExit,
     track: trackSshOperation,
@@ -1528,7 +1561,7 @@ async function executeJournalBatch(
         });
     }
     if (batch.direction === "receive" && response.ok && !finalizationFailed) {
-        notifyReceived(files.length);
+        notifyReceived(history.received);
     }
     if (finalizationFailed && response.ok) {
         return {
@@ -1584,20 +1617,84 @@ async function reportJournalCreationFailure(
     } satisfies SendFilesResponse;
 }
 
-function notifyReceived(count: number) {
-    const [window] = BrowserWindow.getAllWindows();
-    if (!window || window.isFocused() || !Notification.isSupported()) return;
+const activeNotices = new Set<Notification>();
+const openingNotices = new Set<string>();
+
+async function openReceipt(target: ReceiveTarget) {
+    // A Windows click can arrive through both the toast instance and COM.
+    if (openingNotices.has(target.id) || isPreparingToExit) return;
+    openingNotices.add(target.id);
     try {
+        const record = await historyItem(target.id);
+        if ((await accessDownload(record, target.view, shell)).ok) return;
+    } catch {
+        reportDiagnostic("warn", "notification", "receive-lookup-failed");
+    } finally {
+        setTimeout(() => openingNotices.delete(target.id), 1500).unref();
+    }
+    const [window] = BrowserWindow.getAllWindows();
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
+    restoreWindow(window);
+    const show = () => {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed())
+            window.webContents.send("history:show", { id: target.id });
+    };
+    if (window.webContents.isLoadingMainFrame()) window.webContents.once("did-finish-load", show);
+    else show();
+}
+
+function registerWindowsReceipts() {
+    Notification.handleActivation(details => {
+        const target = receiptActivation(details.arguments);
+        if (details.type === "click" && target) void openReceipt(target);
+    });
+    // Portable builds start from a temporary EXE. Keep the shortcut on the
+    // persistent launcher and only update one that belongs to this build.
+    if (!app.isPackaged) return;
+    const launcher = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+    const link = path.join(app.getPath("appData"), "Microsoft", "Windows", "Start Menu", "Programs",
+        "Transmit " + app.getVersion() + ".lnk");
+    try {
+        const shortcut = shell.readShortcutLink(link);
+        if (normalizePathForComparison(shortcut.target) !== normalizePathForComparison(launcher)) return;
+        if (shortcut.appUserModelId === windowsId &&
+            shortcut.toastActivatorClsid?.replace(/[{}]/g, "").toLowerCase() === toastClass) return;
+        if (!shell.writeShortcutLink(link, "update", {
+            target: launcher, appUserModelId: windowsId, toastActivatorClsid: "{" + toastClass + "}",
+        })) reportDiagnostic("warn", "notification", "shortcut-update-failed");
+    } catch {
+        // Installer or custom builds may not have a versioned portable shortcut.
+    }
+}
+
+function notifyReceived(items: TransferHistoryItem[]) {
+    try {
+        const [window] = BrowserWindow.getAllWindows();
+        if (!window || isPreparingToExit || window.isFocused() || !Notification.isSupported()) return;
+        const notice = receiveNotice(items);
+        if (!notice) return;
         const notification = new Notification({
-            title: "Transmit · 已接收文件",
-            body: count + " 个文件已保存，点击查看传输记录",
+            title: notice.title,
+            body: notice.body,
+            ...(process.platform === "win32" ? { toastXml: receiptToast(notice) } : {}),
         });
-        notification.on("click", () => {
-            if (window.isDestroyed()) return;
-            restoreWindow(window);
-            window.webContents.send("history:show");
+        // A timed-out Windows banner may still be clicked in Notification Center.
+        // Bound strong references even on platforms that never emit close.
+        if (activeNotices.size >= 64) activeNotices.delete(activeNotices.values().next().value!);
+        activeNotices.add(notification);
+        const release = () => { activeNotices.delete(notification); };
+        notification.once("click", () => {
+            release();
+            void openReceipt(notice.target);
         });
-        notification.show();
+        notification.once("close", event => {
+            if (process.platform !== "win32" || event.reason !== "timedOut") release();
+        });
+        notification.once("failed", () => {
+            release();
+            reportDiagnostic("warn", "notification", "receive-notification-failed");
+        });
+        try { notification.show(); } catch (error) { release(); throw error; }
     } catch {
         reportDiagnostic("warn", "notification", "receive-notification-failed");
     }
@@ -1607,51 +1704,37 @@ ipcMain.handle("history:access-download", async (
     _event, id: unknown, open: unknown,
 ): Promise<OpenLocalPathResponse> => {
     if (typeof id !== "string" || typeof open !== "boolean") return { ok: false };
-    const entry = (await listTransferHistory()).find((item) => item.id === id);
-    if (entry?.direction !== "receive" || entry.status !== "complete" ||
-        !entry.destination || !path.isAbsolute(entry.destination)) return { ok: false };
-
-    const base = await fs.realpath(entry.destination);
-    if (!(await fs.stat(base)).isDirectory()) return { ok: false };
-    // 旧记录没有重名处理后的实际文件名，只打开已知的下载目录。
-    if (!entry.localFile) {
-        if (open) return { ok: false };
-        const message = await shell.openPath(base);
-        return message ? { ok: false, message } : { ok: true };
-    }
-    const file = await fs.realpath(entry.localFile);
-    if (!isPathStrictlyWithin(base, file) || (await fs.lstat(entry.localFile)).isSymbolicLink())
-        return { ok: false };
-    const attrs = await fs.stat(file);
-    if (entry.folderCount) {
-        if (open || !attrs.isDirectory()) return { ok: false };
-        const message = await shell.openPath(file);
-        return message ? { ok: false, message } : { ok: true };
-    }
-    if (!attrs.isFile()) return { ok: false };
-    if (open) {
-        if (!canOpenDownload(file)) {
-            return { ok: false, message: "请在所在文件夹中确认后打开此类型的文件" };
-        }
-        const message = await shell.openPath(file);
-        return message ? { ok: false, message } : { ok: true };
-    }
-    shell.showItemInFolder(file);
-    return { ok: true };
+    return accessDownload(await historyItem(id), open ? "open" : "reveal", shell);
 });
 
-ipcMain.handle("history:list", async (): Promise<TransferHistoryItem[]> => {
-    const entries = await listTransferHistory();
-    await Promise.all(entries.map(async (entry) => {
-        if (!entry.localFile || entry.direction !== "receive") return;
-        try {
-            const attrs = await fs.lstat(entry.localFile);
-            entry.missing = entry.folderCount ? !attrs.isDirectory() : !attrs.isFile();
-        } catch {
-            entry.missing = true;
-        }
-    }));
-    return entries;
+ipcMain.on("app:version", event => { event.returnValue = app.getVersion(); });
+ipcMain.handle("history:list", () => historyWithAvailability());
+
+ipcMain.handle("history:relink", async (_event, id: unknown) => {
+    if (typeof id !== "string" || isPreparingToExit) return false;
+    const entry = (await historyItem(id))?.item;
+    if (!entry?.localFile || entry.direction !== "receive" || entry.status !== "complete" || entry.folderCount)
+        return false;
+    const result = await dialog.showOpenDialog({
+        title: "重新关联「" + entry.fileName + "」", properties: ["openFile"],
+        defaultPath: entry.destination,
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const file = await observe(result.filePaths[0]);
+    return !!file && relinkDownload(id, file);
+});
+
+ipcMain.handle("history:thumbnail", async (_event, id: unknown) => {
+    if (typeof id !== "string" || isPreparingToExit) return;
+    const record = await historyItem(id);
+    const entry = record?.item;
+    if (!entry?.localFile || !entry.destination || entry.direction !== "receive" || entry.status !== "complete" ||
+        !/\.(png|jpe?g|webp|gif|cr3|heic|avif)$/i.test(entry.localFile)) return;
+    const file = await observe(entry.localFile);
+    if (!file || !record?.key || file.key !== record.key ||
+        !isPathStrictlyWithin(await fs.realpath(entry.destination), await fs.realpath(file.path))) return;
+    const image = await nativeImage.createThumbnailFromPath(file.path, { width: 80, height: 80 });
+    if (!image.isEmpty()) return image.toDataURL();
 });
 
 function includeResolvedIdentity<T extends object>(
@@ -1667,7 +1750,7 @@ ipcMain.handle(
         if (isPreparingToExit) {
             return { ok: false, message: "应用正在退出" };
         }
-        await clearTransferHistory();
+        await inbox.clear();
         return { ok: true };
     },
 );
@@ -1812,6 +1895,23 @@ ipcMain.handle(
         });
     },
 );
+
+let previewController: AbortController | undefined;
+ipcMain.handle("remote:cancel-preview", () => previewController?.abort());
+ipcMain.handle("remote:preview", async (_event, request: unknown): Promise<RemotePreviewResponse> => {
+    const validation = validateBrowseRemoteDirectoryRequest(request);
+    if (!validation.ok) return { ok: false, message: validation.message };
+    if (isPreparingToExit) return { ok: false, message: "应用正在退出" };
+    previewController?.abort();
+    const controller = new AbortController();
+    previewController = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+    try {
+        return await trackSshOperation(() => previewRemoteFile(validation.value, signal));
+    } finally {
+        if (previewController === controller) previewController = undefined;
+    }
+});
 
 ipcMain.handle(
     "remote:prepare-upload-destination",
@@ -2218,27 +2318,6 @@ ipcMain.handle(
         });
     },
 );
-
-function normalizePathForComparison(filePath: string) {
-    const resolved = path.resolve(filePath);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function isPathStrictlyWithin(basePath: string, candidatePath: string) {
-    if (!path.isAbsolute(basePath) || !path.isAbsolute(candidatePath)) {
-        return false;
-    }
-    const relative = path.relative(
-        normalizePathForComparison(basePath),
-        normalizePathForComparison(candidatePath),
-    );
-    return (
-        relative.length > 0 &&
-        relative !== ".." &&
-        !relative.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relative)
-    );
-}
 
 async function cleanupLocalTransferPart(
     batch: TransferJournalBatch,
@@ -2663,22 +2742,33 @@ function controlTransfers(
           };
 }
 
+ipcMain.handle("transfer:prioritize", (_event, request: TransferControlRequest): TransferControlResponse => {
+    const ids = request?.ids ?? [request?.id];
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100000 ||
+        !ids.every(id => typeof id === "string" && id.length > 0 && id.length <= 512)) {
+        return { ok: false, message: "传输任务无效" };
+    }
+    return processTransferScheduler.prioritize(new Set(ids))
+        ? { ok: true }
+        : { ok: false, message: "任务未在排队，可能正在准备或已开始传输" };
+});
+
 ipcMain.handle(
     "transfer:pause",
     (_event, request: TransferControlRequest): TransferControlResponse =>
-        controlTransfers(request, pauseTransfer),
+        controlTransfers(request, id => cloud.uploads.control(id, "pause") ?? pauseTransfer(id)),
 );
 
 ipcMain.handle(
     "transfer:resume",
     (_event, request: TransferControlRequest): TransferControlResponse =>
-        controlTransfers(request, resumeTransfer),
+        controlTransfers(request, id => cloud.uploads.control(id, "resume") ?? resumeTransfer(id)),
 );
 
 ipcMain.handle(
     "transfer:cancel",
     (_event, request: TransferControlRequest): TransferControlResponse =>
-        controlTransfers(request, cancelTransfer),
+        controlTransfers(request, id => cloud.uploads.control(id, "cancel") ?? cancelTransfer(id)),
 );
 
 ipcMain.handle("window:minimize", (event): void => {
@@ -2758,7 +2848,10 @@ function createWindow() {
         shell.openExternal(url);
         return { action: "deny" };
     });
-    window.once("closed", () => void stopPhoneTransfer());
+    window.once("closed", () => {
+        previewController?.abort();
+        void stopPhoneTransfer();
+    });
     window.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
         if (mainFrame && !inPlace) void stopPhoneTransfer();
     });
@@ -2784,8 +2877,9 @@ function createWindow() {
 
     cloud.start();
     startDirectInbox(window);
+    inbox.start(window);
     try {
-        attachQuickWindow(window, () => allowExitWithActiveTransfers);
+        attachQuickWindow(window, () => allowExitWithActiveTransfers, path.join(app.getPath("userData"), "window-layout.json"));
     } catch {
         reportDiagnostic("warn", "window", "tray-unavailable");
     }
@@ -2823,7 +2917,6 @@ if (!hasSingleInstanceLock) {
     app.on("second-instance", reopenWindow);
 
     app.whenReady().then(async () => {
-        if (process.platform === "win32") app.setAppUserModelId("dev.joknem.transmit");
         await initializeDiagnosticLogging().catch(() => undefined);
         let startupPersistenceWasReset = false;
         setDurableJsonEventListener((event) => {
@@ -2896,6 +2989,7 @@ if (!hasSingleInstanceLock) {
             }
         }
         createWindow();
+        if (process.platform === "win32") registerWindowsReceipts();
 
         app.on("activate", reopenWindow);
     });

@@ -1,3 +1,4 @@
+import type { NotifyReceived } from "./receive-notice.js";
 import { app, BrowserWindow, dialog, ipcMain, safeStorage } from "electron";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
@@ -7,19 +8,22 @@ import path from "node:path";
 import WebSocket from "ws";
 import { AsyncMutex } from "./transfer-scheduler.js";
 import { readDurableJson, writeDurableJson, type DurableJsonOptions } from "./durable-json.js";
-import { listTransferHistory, recordDirectHistory } from "./transfer-history.js";
+import { CloudUploads } from "./cloud-upload.js";
+import { hasHistoryTask, recordDirectHistory, recordTransferHistory, syncPhoneReceipts } from "./transfer-history.js";
 import { collectCloudFile, type Delivery } from "./cloud-download.js";
-import type { CloudStatus, CloudAction } from "./ipc.js";
+import type { CloudStatus, CloudAction, PhoneSendRequest, SendFilesResponse, TransferProgressEvent } from "./ipc.js";
 
 type Settings = { ip: string; secret: string; folder: string };
-type Desk = { name: string; files: Delivery[]; phones: CloudStatus["phones"] };
+type Desk = { delivered?: string[]; name: string; files: Delivery[]; phones: CloudStatus["phones"] };
 
 export function registerCloud(ops: {
     stopping: () => boolean;
     track: <T>(fn: () => Promise<T>) => Promise<T>;
-    notify: (count: number) => void;
+    progress: (event: TransferProgressEvent) => void;
+    notify: NotifyReceived;
 }) {
     const lock = new AsyncMutex();
+    const uploads = new CloudUploads();
     const state: CloudStatus = {
         enrolled: false, online: false, phones: [], completed: 0, name: "", folder: "",
     };
@@ -86,7 +90,7 @@ export function registerCloud(ops: {
         let last = 0;
         const id = encodeURIComponent(file.id);
         await collectCloudFile(file, state.folder, settings!.ip, abort.signal, {
-            existing: async taskId => (await listTransferHistory()).some(item => item.taskId === taskId),
+            existing: hasHistoryTask,
             download: offset => request("/api/file/" + id, undefined, offset),
             progress: bytes => {
                 if (Date.now() - last < 180) return;
@@ -95,9 +99,8 @@ export function registerCloud(ops: {
                 emit();
             },
             save: async item => {
-                await recordDirectHistory([item]);
+                await recordDirectHistory([item], ops.notify);
                 state.completed++;
-                ops.notify(1);
                 emit();
             },
             ack: async () => { await api("/api/ack/" + id, { sha: file.sha }); },
@@ -134,7 +137,10 @@ export function registerCloud(ops: {
             if (ops.stopping()) return;
             state.origin = "https://" + settings.ip;
             state.name = desk.name;
-            state.phones = desk.phones;
+            state.phones = desk.phones.map(phone => ({
+                ...phone, name: phone.name + " · " + phone.id.slice(0, 4).toUpperCase(),
+            }));
+            if (desk.delivered && await syncPhoneReceipts(desk.delivered)) state.receipts = (state.receipts ?? 0) + 1;
             state.online = true;
             state.error = undefined;
             if (desk.phones.some(p => p.code) || (state.expires ?? 0) < Date.now()) state.url = undefined;
@@ -169,6 +175,18 @@ export function registerCloud(ops: {
         state.enrolled = true;
         await fs.unlink(seedPath()).catch(() => undefined);
     }
+
+    ipcMain.handle("cloud:send", async (event, request: PhoneSendRequest): Promise<SendFilesResponse> => {
+        const window = BrowserWindow.fromWebContents(event.sender);
+        const phone = state.phones.find(item => !item.code && item.id === request?.phone);
+        if (!window || window.webContents !== event.sender || !settings || !auth || !phone ||
+            ops.stopping() || !state.online || !state.origin)
+            return { ok: false, taskIds: [], message: "请检查云端连接和手机绑定" };
+        const options = { phone, auth, origin: state.origin, progress: ops.progress, save: recordTransferHistory };
+        const result = await ops.track(() => uploads.start(request.ids, options));
+        void sync();
+        return result;
+    });
 
     ipcMain.handle("cloud:action", (event, action: CloudAction) => lock.runExclusive(async () => {
         const window = BrowserWindow.fromWebContents(event.sender);
@@ -213,6 +231,7 @@ export function registerCloud(ops: {
     }));
 
     return {
+        uploads,
         start() {
             if (started) return;
             started = true;
@@ -238,6 +257,7 @@ export function registerCloud(ops: {
         },
         stop() {
             clearInterval(polling);
+            uploads.stop();
             abort.abort();
             socket?.terminate();
         },

@@ -34,6 +34,16 @@ tmp/
 temp/
 
 # Local environment and machine-specific config
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/local.properties
+*.jks
+*.keystore
+*.p12
+*.dpapi
+*.apk
+*.idsig
 desktop/.npmrc
 .env
 .env.*
@@ -55,6 +65,8 @@ config.json
 cloud.invite
 cloud.json
 history.json
+history.sqlite*
+inbox-watch.json
 transfers.json
 backups/
 recovery/

@@ -1,7 +1,6 @@
-import { Activity, useEffect, useRef, useState } from "react";
+import { Activity, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
-    ChevronDown,
-    FileText,
+    FileText, Inbox, SunMoon,
     Pencil, Power, Server, ShieldCheck,
     Minimize2,
     Maximize2,
@@ -10,6 +9,9 @@ import {
     RefreshCw,
     QrCode,
 } from "lucide-react";
+import { useQuickHeight, useQueueFeedback, restoreSelection } from "./workspace-feedback";
+import { useAppearance, appearances } from "./appearance";
+import { DeskOverlays } from "./components/DeskOverlays";
 import { PhoneTransfer } from "./components/PhoneTransfer";
 import { DeviceCard, deviceIcons } from "./components/DeviceCard";
 import {
@@ -34,13 +36,14 @@ import { TransferQueuePanel } from "./components/TransferQueuePanel";
 import { canResumeTransfer } from "./transfer-queue-model";
 import { FilePickerArea, formatSize } from "./components/FilePicker";
 import { WindowControls } from "./components/WindowControls";
-import { isClipboardPasteShortcut } from "./clipboard-paste";
+import { listenForPaste } from "./clipboard-paste";
 import {
     TargetConfigPanel,
     type TargetConfigMode,
 } from "./components/TargetConfigPanel";
 import type { Device, PickedFile } from "./types";
 import type {
+    CloudStatus,
     CreateTargetRequest,
     DownloadFilesRequest,
     FilePickerLocation,
@@ -205,11 +208,15 @@ function applyTransferUpdate(
     transfer: TransferItemData,
     update: TransferProgressEvent,
 ): TransferItemData {
+    const speed = update.status === "running" && transfer.status === "running" &&
+        transfer.speedBytesPerSecond > 0 && update.speedBytesPerSecond > 0
+        ? Math.round(transfer.speedBytesPerSecond * .65 + update.speedBytesPerSecond * .35)
+        : update.speedBytesPerSecond;
     return {
         ...transfer,
         totalBytes: update.totalBytes,
         transferredBytes: update.transferredBytes,
-        speedBytesPerSecond: update.speedBytesPerSecond,
+        speedBytesPerSecond: speed,
         progress:
             update.totalBytes === 0
                 ? update.status === "complete"
@@ -219,14 +226,14 @@ function applyTransferUpdate(
                       100,
                       Math.max(
                           0,
-                          Math.round(
+                          Math.floor(
                               (update.transferredBytes /
                                   update.totalBytes) *
                                   100,
                           ),
                       ),
                   ),
-        speed: getTransferSpeedText(update),
+        speed: getTransferSpeedText({ ...update, speedBytesPerSecond: speed }),
         status: update.status,
         errorMessage: update.errorMessage,
         retryable:
@@ -262,19 +269,13 @@ function upsertTransfer(
     );
 }
 
-function PhoneCard({ onClick }: { onClick: () => void }) {
-    return (
-        <button type="button" className="add-device-card phone-card" onClick={onClick}>
-            <QrCode size={20} />
-            <span>手机快传<small>扫码发到电脑</small></span>
-        </button>
-    );
-}
-
 function App() {
+    const [appearance, setAppearance] = useAppearance();
     const [fullSection, setActiveSection] = useState<AppSection>("send");
+    const [receipt, setReceipt] = useState({ id: "", serial: 0 });
     const [devices, setDevices] = useState<Device[]>([]);
     const peerInbox = usePeerInbox();
+    const [phoneTargets, setPhoneTargets] = useState<Device[]>([]);
     const [phoneOpen, setPhoneOpen] = useState(false);
     const [compact, setCompact] = useState(false);
     // 快速发送只临时展示互传页，完整窗口的导航位置保持不变。
@@ -283,7 +284,7 @@ function App() {
     const [bindingKey, setBindingKey] = useState(false);
     const direct = useDirectInbox(peerInbox.settings?.peerId, peerInbox.settings?.inbox, (count) => {
         void refreshHistory();
-        showNotice("已收到 " + count + " 个直传文件，可在历史中打开");
+        showNotice("已接收 " + count + " 项");
     });
 
     async function changeShortcut(key: QuickShortcut) {
@@ -302,8 +303,8 @@ function App() {
         }
     }
 
-    async function changeMode(value: boolean) {
-        if (document.querySelector('[aria-modal="true"], .target-config-layer')) return;
+    async function changeMode(value: boolean, fromReceipt = false) {
+        if (!fromReceipt && document.querySelector('[aria-modal="true"], .target-config-layer')) return;
         minimizeAfterStart.current = null;
         const mode = await window.transmit?.setCompact(value);
         if (mode === undefined) return;
@@ -317,26 +318,45 @@ function App() {
         if (key) void changeShortcut(key);
         void changeMode(false);
         const offMode = window.transmit?.onRequestMode((value) => void changeMode(value));
-        const offHistory = window.transmit?.onShowHistory(() => {
-            if (document.querySelector('[aria-modal="true"], .target-config-layer')) return;
-            void changeMode(false);
+        const offHistory = window.transmit?.onShowHistory(({ id }) => {
+            void changeMode(false, true);
+            setReceipt(previous => ({ id, serial: previous.serial + 1 }));
             setActiveSection("history");
+            void refreshHistory();
         });
         return () => {
             offMode?.();
             offHistory?.();
         };
     }, []);
+    useEffect(() => {
+        if (fullSection !== "history" && receipt.id) setReceipt({ ...receipt, id: "" });
+    }, [fullSection, receipt]);
     useEffect(() => window.transmit?.onPeerIncoming(registerDownload), []);
     useEffect(() => {
         let count = 0;
-        return window.transmit?.onCloud(status => {
+        let receipts = 0;
+        let active = true;
+        function update(status: CloudStatus) {
+            if (!active) return;
+            setPhoneTargets(status.phones.filter(phone => !phone.code).map(phone => ({
+                id: "phone:" + phone.id, phoneId: phone.id, name: phone.name, state: status.online ? "在线" : "离线",
+                host: status.origin ?? "", type: "smartphone", accent: "blue", source: "manual",
+                detail: "手机云端快传 · 暂存 24 小时 · 服务器可读取文件",
+            })));
+            if (receipts !== (status.receipts ?? 0)) {
+                receipts = status.receipts ?? 0;
+                void refreshHistory();
+            }
             if (status.completed > count) {
                 count = status.completed;
                 void refreshHistory();
-                showNotice("已收到手机发来的文件，可在接收历史中查看");
+                showNotice("已收到手机文件");
             }
-        });
+        }
+        const off = window.transmit?.onCloud(update);
+        void window.transmit?.cloud({ type: "status" }).then(update).catch(() => undefined);
+        return () => { active = false; off?.(); };
     }, []);
     const [historyEntries, setHistoryEntries] = useState<
         TransferHistoryItem[]
@@ -344,7 +364,7 @@ function App() {
     const [isLoadingHistory, setIsLoadingHistory] = useState(false);
     const [historyError, setHistoryError] = useState<string | null>(null);
     const [showAddTargetMenu, setShowAddTargetMenu] = useState(false);
-    const [showQueue, setShowQueue] = useState(true);
+    const [showQueue, setShowQueue] = useState(false);
     const [verificationMode, setVerificationMode] =
         useState<TransferVerification>(() =>
             window.localStorage.getItem("transmit:verification") === "sha256"
@@ -376,9 +396,10 @@ function App() {
     const [routeHint, setRouteHint] = useState<PeerRoute | null>(null);
     const [preparing, setPreparing] = useState(false);
     const peer = peerInbox.settings;
-    const recipients = devices.filter((item) => !hideRelay || item.id !== peer?.serverId);
-    const showAddCard = activeSection === "send" && recipients.length < 3;
-    const recipient = selectRecipient(recipients, preferred, peer?.peerId);
+    const recipients = [...devices.filter((item) => !hideRelay || item.id !== peer?.serverId), ...phoneTargets];
+    const recipient = preferred?.startsWith("phone:")
+        ? phoneTargets.find(item => item.id === preferred)
+        : selectRecipient(recipients, preferred, peer?.peerId);
     const ready = recipient && recipientStatus(recipient, devices, peer, routeHint).available;
     const busy = isInspectingDroppedPaths || preparing;
 
@@ -434,21 +455,31 @@ function App() {
     const preparingRef = useRef(false);
     const minimizeAfterStart = useRef<Set<string> | null>(null);
     const sendButton = useRef<HTMLButtonElement>(null);
-    const isCapturingClipboardImageRef = useRef(false);
+    const isCapturingClipboardRef = useRef(false);
     const noticeTimerRef = useRef<number | null>(null);
     const addTargetMenuRef = useRef<HTMLDivElement>(null);
     const transfers = transferQueue.items;
+    const feedback = useQueueFeedback(transfers, !!transferQueueError, showQueue);
+    useQuickHeight(compact, pickedFiles, !!(confirmDialog || identityUnlock || targetPanel || sshImportCandidates || phoneOpen || showAddTargetMenu));
     // 一组文件全部结束后再清理，保留活动文件夹的完整进度。
     useEffect(() => {
-        if (!transfers.length || transfers.some((item) =>
-            item.status !== "complete" && item.status !== "canceled")) return;
-        const finished = new Set(transfers.map((item) => item.id));
-        for (const id of finished) {
-            knownTransferIdsRef.current.delete(id);
-            transferSnapshotsRef.current.delete(id);
+        if (!transfers.length) {
+            setShowQueue(false);
+            setShowCompletedTransfers(false);
+            return;
         }
-        setShowCompletedTransfers(false);
-        setTransferQueue((queue) => removeTransferFromQueue(queue, finished));
+        if (transfers.some(item => item.status !== "complete" && item.status !== "canceled")) return;
+        const finished = new Set(transfers.map(item => item.id));
+        const timer = window.setTimeout(() => {
+            for (const id of finished) {
+                knownTransferIdsRef.current.delete(id);
+                transferSnapshotsRef.current.delete(id);
+            }
+            setShowCompletedTransfers(false);
+            setShowQueue(false);
+            setTransferQueue(queue => removeTransferFromQueue(queue, finished));
+        }, 4500);
+        return () => clearTimeout(timer);
     }, [transfers]);
 
     const refreshTargets = async () => {
@@ -463,17 +494,50 @@ function App() {
         }
     };
 
+    const [inboxFolder, setInboxFolder] = useState("");
+    const [scanning, setScanning] = useState(false);
+    const historyRequest = useRef(0);
+    useEffect(() => {
+        void window.transmit?.inbox("status").then(result => setInboxFolder(result.folder)).catch(() => undefined);
+        return window.transmit?.onHistoryChanged(() => { void refreshHistory(); });
+    }, []);
+
+    async function scanInbox(action: "scan" | "choose" | "stop") {
+        if (!window.transmit || scanning) return;
+        setScanning(true);
+        try {
+            const result = await window.transmit.inbox(action === "scan" && !inboxFolder ? "choose" : action);
+            setInboxFolder(result.folder);
+            if (result.error) showNotice(result.error, "error");
+            else if (result.added !== undefined)
+                showNotice("补录 " + result.added + " 项 · 更新路径 " + result.moved + " 项" +
+                    (result.skipped ? " · 待复查 " + result.skipped + " 项" : ""));
+            await refreshHistory();
+        } catch { showNotice("未能读取收件目录", "error"); }
+        finally { setScanning(false); }
+    }
+
+    async function relinkEntry(entry: TransferHistoryItem) {
+        try {
+            const ok = await window.transmit?.relink(entry.id);
+            if (ok === false) showNotice("文件与原记录不匹配，请检查文件大小", "error");
+            if (ok) await refreshHistory();
+        } catch { showNotice("无法重新关联文件", "error"); }
+    }
+
     const refreshHistory = async () => {
+        const request = ++historyRequest.current;
         setIsLoadingHistory(true);
         setHistoryError(null);
         try {
             const entries = await window.transmit?.listTransferHistory();
-            setHistoryEntries(entries ?? []);
+            if (request === historyRequest.current) setHistoryEntries(entries ?? []);
         } catch (error) {
+            if (request !== historyRequest.current) return;
             console.log("读取传输历史失败", error);
             setHistoryError("无法读取传输历史");
         } finally {
-            setIsLoadingHistory(false);
+            if (request === historyRequest.current) setIsLoadingHistory(false);
         }
     };
 
@@ -500,14 +564,25 @@ function App() {
         setNotice(null);
     }
 
+    function removePicked(ids: string[]) {
+        if (busy || !ids.length) return;
+        const removed = new Set(ids);
+        setPickedFiles(files => files.filter(file => !removed.has(file.id)));
+        showNotice(`已移除 ${ids.length} 项`, "info", () => {
+            setPickedFiles(current => restoreSelection(pickedFiles, removed, current));
+            dismissNotice();
+        });
+    }
+
     function showNotice(
         message: string,
         tone: AppNoticeModel["tone"] = "info",
+        undo?: () => void,
     ) {
         if (noticeTimerRef.current !== null) {
             window.clearTimeout(noticeTimerRef.current);
         }
-        setNotice({ id: Date.now(), message, tone });
+        setNotice({ id: Date.now(), message, tone, undo });
         if (tone === "error") {
             noticeTimerRef.current = null;
             return;
@@ -515,7 +590,7 @@ function App() {
         noticeTimerRef.current = window.setTimeout(() => {
             setNotice(null);
             noticeTimerRef.current = null;
-        }, 4600);
+        }, undo ? 4000 : 4600);
     }
 
     function requestIdentityUnlock(model: IdentityUnlockModel) {
@@ -1042,92 +1117,35 @@ function App() {
         });
     }
 
-    useEffect(() => {
-        if (activeSection !== "send") {
-            return;
+    const pasteContent = useEffectEvent(async (files: File[]) => {
+        const transmit = window.transmit;
+        if (!transmit || isCapturingClipboardRef.current || busy) return;
+        isCapturingClipboardRef.current = true;
+        try {
+            const paths = files.map(file => transmit.getPathForFile(file)).filter(Boolean);
+            if (paths.length) {
+                await inspectPaths(paths);
+                return;
+            }
+            const response = await transmit.captureClipboard();
+            if (!response.ok) {
+                showNotice(response.message || "无法读取剪贴板", "error");
+                return;
+            }
+            appendPickedFiles([{ ...response.file, preview: response.preview }]);
+            requestAnimationFrame(() => sendButton.current?.focus());
+            showNotice(`已添加 ${response.file.name}`);
+        } catch {
+            showNotice("无法读取剪贴板", "error");
+        } finally {
+            isCapturingClipboardRef.current = false;
         }
+    });
 
-        const pasteIsBlocked = (target: EventTarget | null) =>
-            isEditablePasteTarget(target) ||
-            Boolean(
-                document.querySelector(
-                    '[aria-modal="true"], .add-target-menu, :popover-open',
-                ),
-            );
-
-        const captureClipboardImage = () => {
-            if (isCapturingClipboardImageRef.current) {
-                return;
-            }
-
-            const transmit = window.transmit;
-            if (
-                !transmit ||
-                typeof transmit.captureClipboardImage !== "function"
-            ) {
-                showNotice("剪贴板图片服务不可用，请重启应用", "error");
-                return;
-            }
-
-            isCapturingClipboardImageRef.current = true;
-            showNotice("正在读取剪贴板图片…");
-            void (async () => {
-                try {
-                    const response = await transmit.captureClipboardImage();
-                    if (!response.ok) {
-                        showNotice(
-                            response.message || "无法读取剪贴板图片",
-                            "error",
-                        );
-                        return;
-                    }
-
-                    appendPickedFiles([{ ...response.file, preview: response.preview }]);
-                    requestAnimationFrame(() => sendButton.current?.focus());
-                    showNotice(`已添加 ${response.file.name}`);
-                } catch (error) {
-                    console.log("读取剪贴板图片失败", error);
-                    showNotice("无法读取剪贴板图片", "error");
-                } finally {
-                    isCapturingClipboardImageRef.current = false;
-                }
-            })();
-        };
-
-        const handlePaste = (event: ClipboardEvent) => {
-            if (
-                event.defaultPrevented ||
-                pasteIsBlocked(event.target)
-            ) {
-                return;
-            }
-
-            event.preventDefault();
-            captureClipboardImage();
-        };
-
-        const handlePasteShortcut = (event: KeyboardEvent) => {
-            if (
-                event.defaultPrevented ||
-                !isClipboardPasteShortcut(event) ||
-                pasteIsBlocked(event.target)
-            ) {
-                return;
-            }
-
-            // Chromium may omit image MIME data from Windows screenshot paste
-            // events. Handle the shortcut before the DOM clipboard filter and
-            // let Electron read the native clipboard directly.
-            event.preventDefault();
-            captureClipboardImage();
-        };
-
-        window.addEventListener("keydown", handlePasteShortcut, true);
-        window.addEventListener("paste", handlePaste, true);
-        return () => {
-            window.removeEventListener("keydown", handlePasteShortcut, true);
-            window.removeEventListener("paste", handlePaste, true);
-        };
+    useEffect(() => {
+        if (activeSection !== "send") return;
+        return listenForPaste(target => isEditablePasteTarget(target) ||
+            !!document.querySelector('[aria-modal="true"], .add-target-menu, .desk-menu, :popover-open'), pasteContent);
     }, [activeSection]);
 
     async function handleOpenFilePicker(location?: FilePickerLocation) {
@@ -1201,7 +1219,7 @@ function App() {
                     title: quickTarget ? "将本次拖入的所有项目发送到 " + quickTarget.name + "？" : "添加文件夹中的全部文件？",
                     description: `检测到 ${response.folders.length} 个文件夹，共 ${folderFileCount} 个文件（${formatSize(folderTotalSize)}）。` +
                         (quickTarget && response.directFiles.length ? "另有 " + response.directFiles.length + " 个单独文件。" : ""),
-                    detail: `确认后会递归加入，并在远端保留原有目录结构。${skippedHint}`,
+                    detail: `确认后递归加入文件。发送到手机时仅保留文件名，其他设备保留目录结构。${skippedHint}`,
                     confirmLabel: quickTarget ? "确认发送" : "添加全部文件",
                     icon: "folder",
                 });
@@ -1270,6 +1288,24 @@ function App() {
             setTargetConfigError("保存失败");
         } finally {
             setIsSavingTarget(false);
+        }
+    }
+
+    async function prioritizeTransfer(ids: string[]) {
+        try {
+            const result = await window.transmit?.prioritizeTransfer({ ids });
+            if (!result?.ok) {
+                showNotice(result?.message ?? "无法调整顺序");
+                return;
+            }
+            const first = new Set(ids);
+            setTransferQueue(queue => ({ items: [
+                ...queue.items.filter(item => first.has(item.id)),
+                ...queue.items.filter(item => !first.has(item.id)),
+            ] }));
+            showNotice("已移到等待队列最前");
+        } catch {
+            showNotice("无法调整顺序", "error");
         }
     }
 
@@ -1477,6 +1513,7 @@ function App() {
                 setHistoryError(response?.message ?? "清空传输历史失败");
                 return;
             }
+            historyRequest.current++;
             setHistoryEntries([]);
         } catch (error) {
             console.log("清空传输历史失败", error);
@@ -1502,14 +1539,33 @@ function App() {
     }
 
     useEffect(() => {
-        if (activeSection !== "send" || !pickedFiles.length || busy) return;
+        if (activeSection !== "send" || busy) return;
         function onKey(event: KeyboardEvent) {
-            const action = transferShortcut(event, isEditablePasteTarget(event.target) ||
-                isCapturingClipboardImageRef.current ||
-                !!document.querySelector('[aria-modal="true"], .add-target-menu'));
+            const blocked = isEditablePasteTarget(event.target) || isCapturingClipboardRef.current ||
+                !!document.querySelector('[aria-modal="true"], .add-target-menu, .desk-menu, :popover-open');
+            if (!blocked && notice?.undo && !event.repeat && !event.isComposing && !event.defaultPrevented &&
+                (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "z") {
+                event.preventDefault();
+                notice.undo();
+                return;
+            }
+            const action = transferShortcut(event, blocked);
+            if (compact && action === "recipient") {
+                const device = recipients[Number(event.key) - 1];
+                if (!device) return;
+                event.preventDefault();
+                setPreferred(device.id);
+                if (recipientStatus(device, devices, peer, routeHint).available) {
+                    requestAnimationFrame(() => sendButton.current?.focus());
+                } else {
+                    showNotice(device.name + " 暂不可用");
+                }
+                return;
+            }
+            if (!pickedFiles.length) return;
             if (action === "clear") {
                 event.preventDefault();
-                setPickedFiles([]);
+                removePicked(pickedFiles.map(file => file.id));
             }
             if (action === "send" && ready && recipient &&
                 !(event.target instanceof Element && event.target.closest("button, a, summary"))) {
@@ -1524,6 +1580,7 @@ function App() {
     async function handleSendToDevice(device: Device, quickFiles?: PickedFile[]) {
         const filesToSend = quickFiles ?? pickedFiles;
         if (!filesToSend.length || preparingRef.current || !window.transmit) return;
+        if (notice?.undo) dismissNotice();
         preparingRef.current = true;
         setPreparing(true);
         setIsDraggingFiles(false);
@@ -1541,7 +1598,7 @@ function App() {
         let route: PeerRoute | null = null;
         let endpoint = device;
         try {
-            if (device.id === peerInbox.settings?.peerId) {
+            if (!device.phoneId && device.id === peerInbox.settings?.peerId) {
                 route = await window.transmit!.peerRoute(device.id);
                 if (!route) throw new Error("配对已变更，请刷新后重试");
                 setRouteHint(route);
@@ -1556,7 +1613,7 @@ function App() {
             return false;
         }
         const targetName = route ? device.name + (route.viaRelay ? "（云端中转）" : "（局域网直传）") : device.name;
-        if (!(await ensureDeviceIdentity(endpoint))) {
+        if (!device.phoneId && !(await ensureDeviceIdentity(endpoint))) {
             return false;
         }
 
@@ -1616,15 +1673,18 @@ function App() {
         if (compact && (!quick || !pickedFiles.length)) {
             minimizeAfterStart.current = new Set(filesToSend.map((file) => file.id));
         }
-        const send = route?.viaRelay ? window.transmit?.relayFiles : window.transmit?.sendFiles;
-        void send?.(sendFilesRequest)
+        const send = route?.viaRelay ? window.transmit!.relayFiles : window.transmit!.sendFiles;
+        const transfer = device.phoneId
+            ? window.transmit!.sendPhone({ phone: device.phoneId, ids: filesToSend.map(file => file.id) })
+            : send(sendFilesRequest);
+        void transfer
             .then((response) => {
                 setTransfersIdentityFile(
                     response.taskIds,
                     response.identityFile,
                 );
                 if (response.ok) {
-                    showNotice(response.receiptWarning ? "文件已发送，但收件回执写入失败" : route?.viaRelay
+                    showNotice(response.receiptWarning ? "文件已发送，但收件回执写入失败" : (device.phoneId || route?.viaRelay)
                         ? "已投递至云端，等待 " + device.name + " 领取"
                         : "已发送 " + filesToSend.length + " 个文件至 " + device.name);
                     if (route?.viaRelay) void peerInbox.refresh();
@@ -1737,9 +1797,12 @@ function App() {
     }
 
     function renderTransferQueue() {
+        if (!feedback.show) return null;
         return (
             <TransferQueuePanel
                 transfers={transfers}
+                retainFinished
+                settled={feedback.settled}
                 isExpanded={showQueue || !!transferQueueError}
                 showCompleted={showCompletedTransfers}
                 errorMessage={transferQueueError}
@@ -1751,6 +1814,7 @@ function App() {
                     setShowCompletedTransfers(!showCompletedTransfers)
                 }
                 onDismissError={() => setTransferQueueError(null)}
+                onPrioritize={prioritizeTransfer}
                 onPause={pauseTransfer}
                 onResume={resumeTransfer}
                 onCancel={cancelTransfer}
@@ -1812,105 +1876,59 @@ function App() {
                 >
                     {(activeSection === "send" || activeSection === "settings") && (
                         <section className="content-panel home">
-                            <header className="line-heading">
-                                <h2>
-                                    {activeSection === "send" ? "我的设备" : "设备管理"}
-                                    <span className="device-count">{activeSection === "send" ? recipients.length : devices.length}</span>
-                                </h2>
+                            <header className="line-heading target-line">
+                                {activeSection === "settings" ? <h2>设备管理</h2> : <>
+                                    {recipients.length > 0 && <span className="target-label">发给</span>}
+                                    <div className="recipient-strip" role="group" aria-label="发送目标">
+                                        {recipients.map((device, index) => (
+                                            <DeviceCard key={device.id} device={device}
+                                                onEdit={device.phoneId ? undefined : () => {
+                                                    setTargetConfigError(null);
+                                                    setTargetPanel({ mode: "edit", device });
+                                                }}
+                                                shortcut={compact && index < 9 ? index + 1 : undefined}
+                                                selected={device.id === recipient?.id}
+                                                {...recipientStatus(device, devices, peer, routeHint)}
+                                                disabled={busy}
+                                                isDraggingFiles={isDraggingFiles}
+                                                dragCount={isDraggingFiles ? pickedFiles.length : 0}
+                                                onSelect={() => {
+                                                    setPreferred(device.id);
+                                                    requestAnimationFrame(() => sendButton.current?.focus());
+                                                }}
+                                                onQuickSend={(files) => files
+                                                    ? void handleDropFiles(files, device)
+                                                    : void handleSendToDevice(device)}
+                                            />
+                                        ))}
+                                    </div>
+                                </>}
                                 <div className="toolbar">
-                                    {isCheckingTargets && (
-                                        <span className="toolbar-status">
-                                            <i />
-                                            检测中
-                                        </span>
-                                    )}
-                                    {showAddCard ? (
-                                        <button className="add-target-button import-target" type="button" disabled={isLoadingSshCandidates}
-                                            onClick={() => void handleOpenSshImport()}>
-                                            <Import size={16} />从 SSH 导入
+                                    <div ref={addTargetMenuRef} className="add-target-menu-wrap">
+                                        <button className="add-target-button" type="button" aria-haspopup="true"
+                                            aria-label="添加设备" title="添加设备 · 手机快传" aria-expanded={showAddTargetMenu}
+                                            onClick={() => setShowAddTargetMenu(!showAddTargetMenu)}>
+                                            <Plus size={18} />{(activeSection === "settings" || !recipients.length) && "添加设备"}
                                         </button>
-                                    ) : (
-                                        <div
-                                            ref={addTargetMenuRef}
-                                            className="add-target-menu-wrap"
-                                        >
-                                            <button
-                                                className="add-target-button"
-                                                type="button"
-                                                aria-haspopup={true}
-                                                aria-expanded={showAddTargetMenu}
-                                                onClick={() =>
-                                                    setShowAddTargetMenu(
-                                                        !showAddTargetMenu,
-                                                    )
-                                                }
-                                            >
-                                                <Plus size={17} />
-                                                添加设备
-                                                <ChevronDown size={14} />
-                                            </button>
-                                            {showAddTargetMenu && (
-                                                <div
-                                                    className="add-target-menu"
-                                                >
-                                                    <button
-                                                        type="button"
-                                                        onClick={addDevice}
-                                                    >
-                                                        <Plus size={16} />
-                                                        <span>
-                                                            <strong>手动添加</strong>
-                                                            <small>填写新的 SSH 设备</small>
-                                                        </span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        disabled={
-                                                            isLoadingSshCandidates
-                                                        }
-                                                        onClick={() => {
-                                                            setShowAddTargetMenu(false);
-                                                            void handleOpenSshImport();
-                                                        }}
-                                                    >
-                                                        <Import size={16} />
-                                                        <span>
-                                                            <strong>从 SSH 导入</strong>
-                                                            <small>
-                                                                {isLoadingSshCandidates
-                                                                    ? "正在读取配置"
-                                                                    : "读取 ~/.ssh/config"}
-                                                            </small>
-                                                        </span>
-                                                    </button>
-                                                </div>
-                                            )}
-                                        </div>
-                                    )}
-                                    <button
-                                        className={[
-                                            "icon-button",
-                                            "refresh-button",
-                                            isCheckingTargets ? "is-loading" : "",
-                                        ]
-                                            .filter(Boolean)
-                                            .join(" ")}
-                                        aria-busy={isCheckingTargets}
-                                        aria-label={
-                                            isCheckingTargets
-                                                ? "正在刷新目标"
-                                                : "刷新目标"
-                                        }
-                                        onClick={refreshTargets}
-                                        disabled={isCheckingTargets}
-                                        title={
-                                            isCheckingTargets
-                                                ? "正在刷新目标"
-                                                : "刷新目标"
-                                        }
-                                    >
-                                        <RefreshCw size={19} />
-                                    </button>
+                                        {showAddTargetMenu && <div className="add-target-menu">
+                                            {window.transmit && <button type="button" onClick={() => {
+                                                setShowAddTargetMenu(false);
+                                                setPhoneOpen(true);
+                                            }}><QrCode size={17} />手机快传</button>}
+                                            <button type="button" onClick={async () => {
+                                                if (compact) await changeMode(false);
+                                                addDevice();
+                                            }}><Plus size={16} />手动添加</button>
+                                            <button type="button" disabled={isLoadingSshCandidates} onClick={async () => {
+                                                setShowAddTargetMenu(false);
+                                                if (compact) await changeMode(false);
+                                                void handleOpenSshImport();
+                                            }}><Import size={16} />从 SSH 导入</button>
+                                        </div>}
+                                    </div>
+                                    <button className={"icon-button refresh-button" + (isCheckingTargets ? " is-loading" : "")}
+                                        aria-label="刷新设备" title="刷新设备" aria-busy={isCheckingTargets}
+                                        onClick={refreshTargets} disabled={isCheckingTargets}><RefreshCw size={16} /></button>
                                 </div>
                             </header>
                             {activeSection === "settings" ? (
@@ -1919,7 +1937,7 @@ function App() {
                                         {devices.map((device) => {
                                             const Icon = deviceIcons[device.type];
                                             return (
-                                                <button key={device.id} type="button" className="preference" onClick={() => {
+                                                <button key={device.id} type="button" className="preference" title={device.name + " · " + device.detail} onClick={() => {
                                                     setTargetPanel({ mode: "edit", device });
                                                     setTargetConfigError(null);
                                                 }}>
@@ -1932,9 +1950,20 @@ function App() {
                                                 </button>
                                             );
                                         })}
-                                        {!devices.length && <p>添加设备后，可在这里编辑连接与认证信息。</p>}
+                                        {!devices.length && <p>暂无设备</p>}
                                     </div>
                                     <div className="settings-group">
+                                        <div className="preference">
+                                            <span className="setting-icon"><Inbox size={19} /></span>
+                                            <div className="setting-copy">
+                                                <strong>自动补录收件目录</strong>
+                                                <small>{inboxFolder || "未启用"}{inboxFolder && " · 含子目录"}</small>
+                                            </div>
+                                            {inboxFolder && <button type="button" disabled={scanning}
+                                                onClick={() => void scanInbox("stop")}>停用</button>}
+                                            <button type="button" disabled={scanning}
+                                                onClick={() => void scanInbox("choose")}>{inboxFolder ? "更改目录" : "选择目录"}</button>
+                                        </div>
                                         <DirectInbox model={direct} devices={devices} />
                                         <PeerInbox model={peerInbox} devices={devices} ensureIdentity={ensureDeviceIdentity} />
                                         {peer && (
@@ -1949,6 +1978,16 @@ function App() {
                                         )}
                                     </div>
                                     <div className="settings-group">
+                                        <div className="preference">
+                                            <span className="setting-icon"><SunMoon size={19} /></span>
+                                            <div className="setting-copy"><strong>外观</strong></div>
+                                            <div className="verification" role="group" aria-label="外观">
+                                                {(["light", "dark", "system"] as const).map(mode => (
+                                                    <button key={mode} type="button" aria-pressed={appearance === mode}
+                                                        onClick={() => setAppearance(mode)}>{appearances[mode]}</button>
+                                                ))}
+                                            </div>
+                                        </div>
                                         <ShortcutSetting shortcut={shortcut} busy={bindingKey} onChange={changeShortcut} />
                                         <div className="preference">
                                             <span className="setting-icon"><ShieldCheck size={19} /></span>
@@ -1977,39 +2016,6 @@ function App() {
                                 </>
                             ) : (
                                 <>
-                                    <div className="recipient-strip" role="group" aria-label="发送目标">
-                                        {window.transmit && (compact || recipients.length > 2) && (
-                                            <PhoneCard onClick={() => setPhoneOpen(true)} />
-                                        )}
-                                        {recipients.map((device) => (
-                                            <DeviceCard key={device.id} device={device}
-                                                selected={device.id === recipient?.id}
-                                                {...recipientStatus(device, devices, peer, routeHint)}
-                                                disabled={busy}
-                                                isDraggingFiles={isDraggingFiles}
-                                                onSelect={() => {
-                                                    setPreferred(device.id);
-                                                    requestAnimationFrame(() => sendButton.current?.focus());
-                                                }}
-                                                onQuickSend={(files) => files
-                                                    ? void handleDropFiles(files, device)
-                                                    : void handleSendToDevice(device)}
-                                            />
-                                        ))}
-                                        {window.transmit && !compact && showAddCard && (
-                                            <PhoneCard onClick={() => setPhoneOpen(true)} />
-                                        )}
-                                        {showAddCard && (!compact || !recipients.length) && (
-                                            <button type="button" className="add-device-card"
-                                                onClick={async () => {
-                                                    if (compact) await changeMode(false);
-                                                    addDevice();
-                                                }}>
-                                                <Plus size={19} />
-                                                <span>添加设备<small>电脑 · NAS · 手机</small></span>
-                                            </button>
-                                        )}
-                                    </div>
                                     {!compact && peer && (peerInbox.error || peerInbox.deliveries.some((item) => item.state === "held")) && (
                                         <button type="button" className="delivery-link" onClick={() => setActiveSection("history")}>
                                             {peerInbox.error ? "云端收件需要处理" : "有云端文件未完成领取"} ›
@@ -2023,16 +2029,12 @@ function App() {
                                         needsRecipient={!recipient && recipients.length > 1}
                                         isInspecting={isInspectingDroppedPaths}
                                         pickedFiles={pickedFiles}
-                                        onRemove={(ids) => {
-                                            const removed = new Set(ids);
-                                            setPickedFiles((files) => files.filter((file) => !removed.has(file.id)));
-                                        }}
+                                        onRemove={removePicked}
                                         onFilesDragStart={() => setIsDraggingFiles(true)}
                                         onFilesDragEnd={() => setIsDraggingFiles(false)}
                                     />
                                     {pickedFiles.length > 0 && (
                                         <div className="submit-bar">
-                                            <small>Esc 清空</small>
                                             <button className="primary" type="button" ref={sendButton}
                                                 disabled={!ready || busy}
                                                 onClick={() => recipient && void handleSendToDevice(recipient)}>
@@ -2041,7 +2043,7 @@ function App() {
                                         </div>
                                     )}
                                     {!compact && (
-                                        <RecentTransfers entries={historyEntries} deliveries={peerInbox.deliveries}
+                                        <RecentTransfers recipient={recipient} onRelink={relinkEntry} entries={historyEntries} deliveries={peerInbox.deliveries}
                                             onHistory={() => setActiveSection("history")} onReveal={revealDownload} />
                                     )}
                                 </>
@@ -2049,21 +2051,22 @@ function App() {
                         </section>
                     )}
 
+                    <Activity mode={activeSection === "receive" ? "visible" : "hidden"}>
+                        <section className="content-panel receive-panel">
+                            <ReceivePanel
+                                active={activeSection === "receive"}
+                                devices={devices}
+                                isCheckingTargets={isCheckingTargets}
+                                onRefreshTargets={() => void refreshTargets()}
+                                onEnsureIdentity={ensureDeviceIdentity}
+                                onDownload={handleDownloadFiles}
+                            />
+                        </section>
+                    </Activity>
                     <Activity mode={compact ? "hidden" : "visible"}>
-                        {fullSection === "receive" && (
-                            <section className="content-panel receive-panel">
-                                <ReceivePanel
-                                    devices={devices}
-                                    isCheckingTargets={isCheckingTargets}
-                                    onRefreshTargets={() => void refreshTargets()}
-                                    onEnsureIdentity={ensureDeviceIdentity}
-                                    onDownload={handleDownloadFiles}
-                                />
-                            </section>
-                        )}
-
                         {fullSection === "history" && (
-                            <HistoryPanel
+                            <HistoryPanel key={receipt.serial} receiptId={receipt.id}
+                                scanning={scanning} onScan={() => void scanInbox("scan")} onRelink={relinkEntry}
                                 deliveries={peerInbox.deliveries}
                                 onReveal={revealDownload}
                                 entries={historyEntries}
@@ -2095,12 +2098,15 @@ function App() {
                     </Activity>
 
                     {compact ? (
-                        <button className="quick-status" type="button" onClick={() => void changeMode(false)}>
+                        <button className="quick-status" type="button" onClick={() => {
+                            if (transfers.length || transferQueueError) setShowQueue(true);
+                            void changeMode(false);
+                        }}>
                             {transferQueueError || (transfers.some((item) => item.status === "failed" || item.status === "interrupted")
-                                ? "有未完成任务，打开完整窗口查看"
+                                ? "未完成任务 · 查看队列"
                                 : transfers.some((item) => !isTerminalTransferStatus(item.status))
                                     ? "正在传输 · 查看队列"
-                                    : "发送后自动最小化 · 查看详情")}
+                                    : "打开完整窗口")}
                         </button>
                     ) : renderTransferQueue()}
                 </div>
@@ -2157,6 +2163,7 @@ function App() {
                         onConfirm={() => resolveConfirmation(true)}
                     />
                 )}
+                <DeskOverlays />
                 {notice && (
                     <AppNotice
                         key={notice.id}

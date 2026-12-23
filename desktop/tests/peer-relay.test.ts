@@ -33,7 +33,7 @@ import {
     inspectMailboxes,
     savePeerSettings,
 } from "../electron/peer-relay";
-import { downloadFilesWithSftp, sendFilesWithSftp } from "../electron/transfer";
+import { browseRemoteDirectory, downloadFilesWithSftp, previewRemoteFile, sendFilesWithSftp } from "../electron/transfer";
 import { fingerprintHostKey } from "../electron/ssh-auth";
 import {
     getTransferJournalBatch,
@@ -261,6 +261,33 @@ it.skipIf(!subsystem)(
             });
             expect(upload.ok, upload.message).toBe(true);
             expect(upload.receiptWarning).toBeUndefined();
+            // Exercise the same OpenSSH subsystem used by remote path completion.
+            const browse = (path: string) => browseRemoteDirectory({
+                targetId: peer.id, host: peer.host, port: peer.port, username: peer.username,
+                hostKeyFingerprint: peer.hostKeyFingerprint, identityFile, path,
+            });
+            const listing = await browse("~/direct/");
+            expect(listing.ok, listing.message).toBe(true);
+            expect(listing.homePath).toBeTruthy();
+            expect(listing.parentPath).toBe(listing.homePath);
+            const folder = listing.entries.find(item => item.type === "directory" && item.name === "资料");
+            expect(folder).toBeDefined();
+            const preview = (path: string) => previewRemoteFile({
+                targetId: peer.id, host: peer.host, port: peer.port, username: peer.username,
+                hostKeyFingerprint: peer.hostKeyFingerprint, identityFile, path,
+            });
+            const sample = await preview(folder!.path + "/你好.txt");
+            expect(sample.ok, sample.ok ? "" : sample.message).toBe(true);
+            if (sample.ok) expect(new TextDecoder().decode(sample.bytes)).toEqual("远端收件");
+            expect(await preview(folder!.path + "/unknown.exe")).toMatchObject({ ok: false });
+            await fs.writeFile(path.join(cloud, "long.txt"), "z".repeat(300000));
+            const clipped = await preview(listing.homePath + "/long.txt");
+            expect(clipped).toMatchObject({ ok: true, truncated: true });
+            if (clipped.ok) expect(clipped.bytes.byteLength).toBe(256 * 1024);
+            expect(await browse(folder!.path)).toMatchObject({ ok: true, parentPath: listing.currentPath });
+            expect(await browse("~/direct/不存在的测试目录")).toMatchObject({
+                ok: false, message: "远端目录不存在",
+            });
             const [receiptFile] = await fs.readdir(directory);
             expect(receiptFile).toMatch(/^[a-f0-9]{64}\.json$/);
             const manifest = await fs.readFile(path.join(directory, receiptFile), "utf8");
@@ -271,8 +298,9 @@ it.skipIf(!subsystem)(
             registerDirectInbox({ notify, track: (fn) => fn(), stopping: () => false });
             const results = await Promise.all([invoke("direct:scan"), invoke("direct:scan")]);
             expect(results.map((item) => item.received)).toEqual([3, 0]);
-            expect(notify).toHaveBeenCalledExactlyOnceWith(3);
             const receivedEntries = await listTransferHistory();
+            expect(notify).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining(receivedEntries));
+            expect(notify.mock.calls[0][0]).toHaveLength(2);
             expect(receivedEntries).toHaveLength(2);
             expect(receivedEntries).toContainEqual(expect.objectContaining({
                 direction: "receive", fileName: "资料", folderCount: 2,

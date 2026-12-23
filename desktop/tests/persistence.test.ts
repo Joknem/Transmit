@@ -342,7 +342,8 @@ describe("transfer history persistence", () => {
     });
 
     it("restores corrupt history from backup and quarantines the damaged file", async () => {
-        await recordTransferHistory(historyItem);
+        await fs.mkdir(path.dirname(getTransferHistoryBackupPath()), { recursive: true });
+        await fs.writeFile(getTransferHistoryBackupPath(), JSON.stringify({ version: 1, entries: [historyItem] }));
         await fs.writeFile(getTransferHistoryPath(), "{broken", "utf-8");
 
         await expect(listTransferHistory()).resolves.toEqual([historyItem]);
@@ -422,7 +423,7 @@ describe("transfer history persistence", () => {
         ]);
     });
 
-    it("keeps only the newest configured maximum number of records", async () => {
+    it("migrates legacy records and limits only the compatibility snapshot", async () => {
         const existingItems = Array.from(
             { length: MAX_HISTORY_ITEMS },
             (_, index) => makeHistoryItem(index + 1),
@@ -440,9 +441,10 @@ describe("transfer history persistence", () => {
         await recordTransferHistory(newest);
         const history = await listTransferHistory();
 
-        expect(history).toHaveLength(MAX_HISTORY_ITEMS);
+        expect(history).toHaveLength(MAX_HISTORY_ITEMS + 1);
+        expect(JSON.parse(await fs.readFile(getTransferHistoryPath(), "utf8")).entries).toHaveLength(MAX_HISTORY_ITEMS);
         expect(history.some((item) => item.taskId === newest.taskId)).toBe(true);
-        expect(history.some((item) => item.taskId === "task-1")).toBe(false);
+        expect(history.some((item) => item.taskId === "task-1")).toBe(true);
     });
 
     it("clears both primary and backup so old history cannot be restored", async () => {

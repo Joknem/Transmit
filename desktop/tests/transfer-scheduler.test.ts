@@ -126,3 +126,18 @@ describe("TransferScheduler", () => {
         blocked?.release();
     });
 });
+
+it("优先传输只改变等待顺序，不抢占已开始的任务", async () => {
+    const queue = new TransferScheduler(1, 1);
+    const active = await queue.acquire("one", "a");
+    const next = queue.acquire("one", "b");
+    const last = queue.acquire("one", "c");
+    expect(queue.prioritize(new Set(["a"]))).toBe(false);
+    expect(queue.prioritize(new Set(["c"]))).toBe(true);
+    expect(queue.snapshot()).toMatchObject({ active: 1, waiting: 2 });
+    active?.release();
+    expect(await Promise.race([next.then(() => "b"), last.then(() => "c")])).toBe("c");
+    (await last)?.release();
+    (await next)?.release();
+    expect(queue.snapshot().active).toBe(0);
+});

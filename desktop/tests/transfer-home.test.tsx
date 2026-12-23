@@ -117,10 +117,10 @@ describe("互传首页显示", () => {
         expect(relayStatus(relay, [{ ...receipt, state: "held" }])).toBe("领取未完成");
         expect(relayStatus(relay, [{ ...receipt, state: "ready" }])).toBe("等待领取");
         expect(relayStatus(relay, [{ ...receipt, outgoing: false }])).toBe("已上传");
-        const html = renderToStaticMarkup(<RecentTransfers onHistory={noop} onReveal={noop}
+        const html = renderToStaticMarkup(<RecentTransfers deliveries={[]} onRelink={noop} onHistory={noop} onReveal={noop}
             entries={[base, { ...base, id: "b", status: "failed" },
                 { ...base, id: "c", direction: "send" }, { ...base, id: "d", fileName: "d.pdf" }]} />);
-        expect(html.match(/打开所在文件夹/g)).toHaveLength(1);
+        expect(html.match(/aria-label="打开所在文件夹"/g)).toHaveLength(1);
         expect(html).not.toContain("d.pdf");
     });
 });

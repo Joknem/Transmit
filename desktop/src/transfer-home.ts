@@ -1,6 +1,6 @@
 import type { PeerDeliveryStatus, TransferHistoryItem, PeerRoute, PeerSettings, TargetPayload } from "../electron/ipc";
 
-type Target = Pick<TargetPayload, "id" | "state">;
+type Target = Pick<TargetPayload, "id" | "state"> & { phoneId?: string };
 
 export function selectRecipient<T extends Target>(
     devices: T[], preferred: string | null, peerId?: string,
@@ -14,6 +14,7 @@ export function selectRecipient<T extends Target>(
 export function recipientStatus(
     device: Target, devices: Target[], settings: PeerSettings | null, route: PeerRoute | null,
 ) {
+    if (device.phoneId) return { label: device.state === "在线" ? "云端投递" : "云端离线", available: device.state === "在线" };
     if (device.id !== settings?.peerId) {
         return { label: device.state, available: device.state === "在线" };
     }
@@ -30,6 +31,7 @@ export function recipientStatus(
 export function transferShortcut(event: KeyboardEvent, blocked: boolean) {
     if (blocked || event.defaultPrevented || event.repeat || event.isComposing ||
         event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (/^[1-9]$/.test(event.key)) return "recipient";
     if (event.key === "Escape") return "clear";
     if (event.key === "Enter") return "send";
 }
@@ -38,6 +40,9 @@ export function relayStatus(
     entry: TransferHistoryItem, deliveries: PeerDeliveryStatus[],
 ) {
     if (entry.direction !== "send" || entry.status !== "complete") return;
+    if (entry.destination === "phone://pending") return "等待领取";
+    if (entry.destination === "phone://received") return "已领取";
+    if (entry.destination === "phone://expired") return "回执已过期";
     const match = entry.destination?.match(/\/\.transmit-relay-v1\/[AB]\/([^/]+)\.upload$/);
     if (!match) return;
     const receipt = deliveries.find((item) => item.outgoing && item.key === match[1]);

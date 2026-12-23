@@ -84,35 +84,57 @@ foreach ($directory in $directories) {
     if ($clean) { $oldBundles += $bundle } else { $obsolete += $executable }
 }
 
-$desktop = [Environment]::GetFolderPath('DesktopDirectory')
+$folders = @(
+    [Environment]::GetFolderPath('DesktopDirectory')
+    [Environment]::GetFolderPath('Programs')
+) | Select-Object -Unique
 $shell = New-Object -ComObject WScript.Shell
-$linkPath = Join-Path $desktop "Transmit $version.lnk"
+$linkPaths = @()
+$currentTargets = @((Join-Path $output "Transmit $version.exe"), (Join-Path $unpacked 'Transmit.exe'))
 $oldTargets = $obsolete + @($oldBundles | ForEach-Object { Join-Path $_ 'Transmit.exe' })
 $oldLinks = @()
-foreach ($file in Get-ChildItem -LiteralPath $desktop -Filter 'Transmit*.lnk' -File) {
-    $link = $shell.CreateShortcut($file.FullName)
-    if ($file.FullName -eq $linkPath) {
-        if ($link.TargetPath -notin @((Join-Path $output "Transmit $version.exe"), (Join-Path $unpacked 'Transmit.exe')) -and
-            $link.TargetPath -notin $oldTargets) { throw "Shortcut already in use: $linkPath" }
-    } elseif ($link.TargetPath -in $oldTargets) {
-        $oldLinks += $file.FullName
+# Check both locations for conflicts before changing either one.
+foreach ($folder in $folders) {
+    if (!$folder -or !(Test-Path -LiteralPath $folder -PathType Container)) { throw "Shortcut folder unavailable: $folder" }
+    $linkPath = Join-Path $folder "Transmit $version.lnk"
+    $linkPaths += $linkPath
+    foreach ($file in Get-ChildItem -LiteralPath $folder -Filter 'Transmit*.lnk' -File -Force) {
+        $link = $shell.CreateShortcut($file.FullName)
+        if ($file.FullName -eq $linkPath) {
+            if ($link.TargetPath -notin $currentTargets -and $link.TargetPath -notin $oldTargets) {
+                throw "Shortcut already in use: $linkPath"
+            }
+        } elseif ($link.TargetPath -in $oldTargets) {
+            $oldLinks += $file.FullName
+        } elseif ($file.Name -match '^Transmit (\d+\.\d+\.\d+)\.lnk$' -and [version]$Matches[1] -lt $current) {
+            # Earlier builds may already have removed the executable behind a Start menu link.
+            $previous = $Matches[1]
+            $previousOutput = Join-Path $root $previous
+            if ($link.TargetPath -in @(
+                (Join-Path $previousOutput "Transmit $previous.exe")
+                (Join-Path $previousOutput 'win-unpacked\Transmit.exe')
+                (Join-Path $root "Transmit $previous.exe")
+            )) { $oldLinks += $file.FullName }
+        }
     }
+    Write-Output "Shortcut: $linkPath -> $target"
 }
 
-Write-Output "Shortcut: $linkPath -> $target"
 if ($Preview) {
     $oldLinks + $obsolete + $oldBundles | ForEach-Object { Write-Output "Would remove: $_" }
     return
 }
 
-$shortcut = $shell.CreateShortcut($linkPath)
-$shortcut.TargetPath = $target
-$shortcut.WorkingDirectory = Split-Path -Parent $target
-$shortcut.IconLocation = "$target,0"
-$shortcut.Description = "Transmit $version"
-$shortcut.Save()
-if (!(Test-Path -LiteralPath $linkPath -PathType Leaf) -or
-    $shell.CreateShortcut($linkPath).TargetPath -ne $target) { throw 'Shortcut verification failed' }
+foreach ($linkPath in $linkPaths) {
+    $shortcut = $shell.CreateShortcut($linkPath)
+    $shortcut.TargetPath = $target
+    $shortcut.WorkingDirectory = Split-Path -Parent $target
+    $shortcut.IconLocation = "$target,0"
+    $shortcut.Description = "Transmit $version"
+    $shortcut.Save()
+    if (!(Test-Path -LiteralPath $linkPath -PathType Leaf) -or
+        $shell.CreateShortcut($linkPath).TargetPath -ne $target) { throw "Shortcut verification failed: $linkPath" }
+}
 
 foreach ($file in $oldLinks) { Remove-Item -LiteralPath $file }
 foreach ($file in $obsolete) {

@@ -457,15 +457,15 @@ body,
 .yorozuya-paper .add-target-button:hover,
 .yorozuya-paper .ssh-import-button:hover:not(:disabled),
 .yorozuya-paper .icon-button:hover,
-.yorozuya-paper .history-log-button:hover,
-.yorozuya-paper .history-refresh-button:hover {
+.yorozuya-paper .history-log-button:enabled:hover,
+.yorozuya-paper .history-refresh-button:enabled:hover {
     border-color: rgba(25, 111, 189, 0.66);
     color: var(--paper-action-hover);
     background: var(--paper-action-soft);
     transform: none;
 }
 
-.yorozuya-paper .history-clear-button:hover {
+.yorozuya-paper .history-clear-button:enabled:hover {
     border-color: rgba(180, 35, 24, 0.35);
     color: var(--paper-danger);
     background: #fbefeb;
@@ -788,7 +788,7 @@ body,
 
 .yorozuya-paper .file-check {
     border-color: var(--paper-line-strong);
-    background: var(--paper-raised);
+    background-color: var(--paper-raised);
 }
 
 .yorozuya-paper .file-check.checked {
@@ -878,25 +878,6 @@ body,
     font-weight: 800;
     letter-spacing: 0.18em;
     pointer-events: none;
-}
-
-.yorozuya-paper .history-filters {
-    padding: 3px;
-    border: 1px solid rgba(212, 204, 189, 0.72);
-    border-radius: 9px;
-    background: rgba(238, 233, 221, 0.66);
-}
-
-.yorozuya-paper .history-filters button {
-    border-radius: 7px;
-    color: var(--ink-muted);
-}
-
-.yorozuya-paper .history-filters button:hover,
-.yorozuya-paper .history-filters button.active {
-    color: var(--paper-action);
-    background: var(--paper-raised);
-    box-shadow: 0 2px 5px rgba(57, 48, 35, 0.08);
 }
 
 .yorozuya-paper .history-list {
@@ -1000,7 +981,6 @@ body,
 }
 
 .yorozuya-paper .config-field span,
-.yorozuya-paper .target-config-notice,
 .yorozuya-paper .app-dialog p,
 .yorozuya-paper .app-dialog small {
     color: var(--ink-muted);
@@ -1010,28 +990,8 @@ body,
     color: var(--ink-faint);
 }
 
-.yorozuya-paper .target-origin-note,
 .yorozuya-paper .destination-check-message {
     color: var(--ink-faint);
-}
-
-.yorozuya-paper .target-config-notice {
-    border-color: var(--paper-line);
-    border-radius: 10px;
-    background: rgba(238, 233, 221, 0.6);
-}
-
-.yorozuya-paper .config-field input,
-.yorozuya-paper .config-field select {
-    border-color: var(--paper-line);
-    color: var(--ink);
-    background: #fffdf7;
-}
-
-.yorozuya-paper .config-field input:focus,
-.yorozuya-paper .config-field select:focus {
-    border-color: var(--paper-action);
-    box-shadow: 0 0 0 3px rgba(25, 111, 189, 0.12);
 }
 
 .yorozuya-paper .config-field-heading label {
@@ -1250,13 +1210,6 @@ body,
         grid-template-columns: 164px minmax(0, 1fr);
     }
 
-    .yorozuya-paper .download-conflict-hint {
-        display: none;
-    }
-
-    .yorozuya-paper .receive-download-bar {
-        grid-template-columns: minmax(140px, 1fr) auto;
-    }
 }
 
 @media (max-height: 760px) {

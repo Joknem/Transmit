@@ -74,7 +74,7 @@ function LocalTransfer({ onClose, onReceived, onCloud }: Props & { onCloud: () =
                 <button type="button" aria-label="结束手机快传" onClick={close}><X size={18} /></button>
             </header>
             <div className="phone-tabs">
-                <button disabled={!!file} onClick={onCloud}>云端 · 支持流量</button>
+                <button aria-pressed="false" disabled={!!file} onClick={onCloud}>云端 · 支持流量</button>
                 <button aria-pressed="true">局域网直传</button>
             </div>
             {phase === "waiting" && state?.url && (
@@ -83,7 +83,7 @@ function LocalTransfer({ onClose, onReceived, onCloud }: Props & { onCloud: () =
                         title="用手机相机扫码连接" />
                     <div>
                         <strong>手机扫码发送</strong>
-                        <p>手机和电脑需在同一局域网，扫码后请在这里允许连接。</p>
+                        <p>在同一局域网内扫码连接。</p>
                         <small>二维码 {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")} 后失效</small>
                         {state.networks.length > 1 ? (
                             <select value={state.address} aria-label="选择局域网地址" disabled={busy}
@@ -100,7 +100,7 @@ function LocalTransfer({ onClose, onReceived, onCloud }: Props & { onCloud: () =
                 <div className="phone-center">
                     <Smartphone size={28} />
                     <strong>{client.name} 请求连接 · {client.address}</strong>
-                    <p>请核对手机上的确认码，一致后允许本次接收。</p>
+                    <p>确认与手机上的代码一致后允许接收。</p>
                     <b>{client.code}</b>
                     <div className="phone-actions">
                         <button disabled={busy} onClick={() => void act({ type: "reject", code: client.code })}>拒绝</button>
@@ -127,7 +127,7 @@ function LocalTransfer({ onClose, onReceived, onCloud }: Props & { onCloud: () =
                         <p>断开会取消正在接收的文件。</p>
                         <div className="phone-actions">
                             <button onClick={() => setConfirmStop(false)}>继续接收</button>
-                            <button onClick={onClose}>断开连接</button>
+                            <button className="danger" onClick={onClose}>断开连接</button>
                         </div>
                     </> : <div className="phone-actions">
                         <button onClick={close}>结束快传</button>

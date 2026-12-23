@@ -18,6 +18,7 @@ import { Client, type ConnectConfig, type SFTPWrapper } from "ssh2";
 import type {
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
+    RemotePreviewResponse,
     DownloadDirectoryPayload,
     DownloadFilesRequest,
     DownloadFilesResponse,
@@ -448,10 +449,12 @@ function connectSsh(config: ConnectConfig, batch: TransferBatch) {
 async function connectSshWithFallback(
     candidates: SshConnectCandidates,
     batch: TransferBatch,
+    signal?: AbortSignal,
 ) {
     let lastError: unknown;
 
     for (const config of candidates.configs) {
+        signal?.throwIfAborted();
         if (batch.controls.length > 0 && batch.controls.every(isStopped)) {
             throw new Error("用户取消了传输");
         }
@@ -2444,6 +2447,69 @@ export async function withRelaySftp<T>(
     }
 }
 
+const previewMime = new Map([
+    [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".png", "image/png"], [".gif", "image/gif"],
+    [".bmp", "image/bmp"], [".webp", "image/webp"], [".svg", "image/svg+xml"], [".pdf", "application/pdf"],
+]);
+
+export async function previewRemoteFile(
+    request: BrowseRemoteDirectoryRequest,
+    signal: AbortSignal = AbortSignal.timeout(60_000),
+): Promise<RemotePreviewResponse> {
+    const pathName = request.path;
+    if (!pathName?.startsWith("/") || pathName.includes("\0") || !request.hostKeyFingerprint) {
+        return { ok: false, message: "请确认设备指纹和文件路径" };
+    }
+    const ext = path.posix.extname(pathName).toLowerCase();
+    const text = /^\.(txt|log|md|tex|csv|json|xml|toml|ya?ml|py|m|ipynb|cpp|c|h|js|ts|tsx|css|rs|go|sh|ini|conf|html)$/.test(ext);
+    const mime = text ? "text/plain" : previewMime.get(ext);
+    if (!mime) return { ok: false, message: "暂不支持此格式，请下载后查看" };
+    const batch = createTransferBatch();
+    const stop = () => batch.client?.destroy();
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+        const configs = await createConnectConfigs(request);
+        signal.throwIfAborted();
+        const client = await connectSshWithFallback(configs, batch, signal);
+        signal.throwIfAborted();
+        const sftp = await openSftp(client);
+        const info = await getRemoteLinkAttributes(sftp, pathName);
+        if (!info.isFile() || !Number.isSafeInteger(info.size) || info.size < 0) {
+            return { ok: false, message: "只能预览普通文件" };
+        }
+        const limit = text ? 256 * 1024 : 12 * 1024 * 1024;
+        if (!text && info.size > limit) return { ok: false, message: "超过 12 MB，请下载后查看" };
+        const length = Math.min(limit, info.size);
+        const bytes = new Uint8Array(length);
+        if (length) {
+            // ssh2 closes the handle asynchronously after EOF. Wait for its
+            // acknowledgement before ending the temporary SSH connection.
+            const stream = sftp.createReadStream(pathName, { start: 0, end: length - 1 });
+            let offset = 0;
+            await new Promise<void>((resolve, reject) => {
+                stream.once("error", reject);
+                stream.once("close", () => resolve());
+                stream.on("data", (part: Buffer) => {
+                    if (offset + part.length > length) {
+                        stream.destroy(new Error("文件已变化"));
+                        return;
+                    }
+                    bytes.set(part, offset);
+                    offset += part.length;
+                });
+            });
+            if (offset !== length) return { ok: false, message: "文件已变化，请刷新目录" };
+        }
+        if (text && bytes.includes(0)) return { ok: false, message: "无法预览二进制内容" };
+        return { ok: true, mime, bytes, truncated: info.size > limit };
+    } catch {
+        return { ok: false, message: signal.aborted ? "预览已取消或超时" : "无法读取文件，请检查连接或刷新目录" };
+    } finally {
+        signal.removeEventListener("abort", stop);
+        batch.client?.end();
+    }
+}
+
 export async function browseRemoteDirectory(
     request: BrowseRemoteDirectoryRequest,
 ): Promise<BrowseRemoteDirectoryResponse> {
@@ -2455,23 +2521,27 @@ export async function browseRemoteDirectory(
         client = await connectSshWithFallback(connectConfigs, batch);
         const sftp = await openSftp(client);
         const remoteHome = await getRemoteHome(sftp);
-        const currentPath = resolveRemoteDirectory(remoteHome, request.path);
+        const resolved = resolveRemoteDirectory(remoteHome, request.path);
+        const currentPath = resolved.replace(/\/+$/, "") || "/";
         const entries = await readRemoteDirectory(sftp, currentPath);
         const parentPath = path.posix.dirname(currentPath);
         return {
             ok: true,
             currentPath,
+            homePath: remoteHome,
             ...(parentPath !== currentPath ? { parentPath } : {}),
             entries,
         };
     } catch (error) {
+        const failure = classifyTransferError(error, {
+            phase: "connect", location: "remote", operation: "read",
+        });
         return {
             ok: false,
             entries: [],
-            message: classifyTransferError(error, {
-                phase: "connect",
-                location: "remote",
-            }).message,
+            errorCode: failure.code,
+            message: failure.code === "SOURCE_NOT_FOUND" ? "远端目录不存在" :
+                failure.code === "REMOTE_PERMISSION_DENIED" ? "没有权限读取该目录" : failure.message,
         };
     } finally {
         client?.end();

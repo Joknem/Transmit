@@ -1,0 +1,154 @@
+.yorozuya-paper :is(.target-config-panel, .app-dialog, .phone-dialog) {
+    border: 1px solid var(--outline);
+    border-radius: var(--panel-radius);
+    padding: 20px;
+    background: var(--paper-raised);
+    box-shadow: 0 16px 48px #342e2233;
+    color: var(--ink);
+    font: 14px/1.5 var(--font-ui);
+}
+.yorozuya-paper .target-config-panel { width: min(520px, 100%); gap: 16px; }
+.target-config-panel .target-config-header { align-items: center; }
+.yorozuya-paper :is(.target-config-header h2, .app-dialog h2, .phone-dialog header) {
+    margin: 0;
+    color: var(--ink);
+    font: 650 18px/26px var(--font-ui);
+    letter-spacing: normal;
+}
+.yorozuya-paper :is(.target-config-header .icon-button, .phone-dialog header button) {
+    display: grid;
+    place-items: center;
+    height: var(--compact-height);
+    width: var(--compact-height);
+    padding: 0;
+    border: none;
+    color: var(--ink-muted);
+    background: transparent;
+    border-radius: 8px;
+    box-shadow: none;
+}
+.yorozuya-paper :is(.target-config-header .icon-button, .phone-dialog header button):enabled:hover {
+    color: var(--ink);
+    background: #eae7df;
+}
+.target-config-panel .target-config-body, .ssh-import-panel .ssh-candidate-list {
+    padding: 4px;
+    margin: -4px;
+    scrollbar-gutter: auto;
+    gap: 12px;
+}
+.target-config-body .config-field { gap: 5px; min-width: 0; }
+.config-field-row { align-items: start; }
+.config-field-row.name-row, .config-field-row.host-row { grid-template-columns: minmax(0, 1fr) 128px; }
+.config-field > span:first-child, .config-field-heading {
+    min-height: 24px;
+    display: flex;
+    align-items: center;
+}
+.config-field > span:first-child, .config-field-heading label { font: 550 13px/20px var(--font-ui); }
+.config-field select { width: 100%; }
+.yorozuya-paper :is(.target-config-panel, .cloud-dialog, .app-dialog) input:not([type="checkbox"]) {
+    height: var(--control-height);
+    min-width: 0;
+    border: 1px solid var(--outline);
+    border-radius: var(--control-radius);
+    padding: 0 10px;
+    background: var(--surface);
+    color: var(--ink);
+    font: var(--control-font);
+    outline: none;
+    box-shadow: none;
+}
+.yorozuya-paper :is(.target-config-panel, .cloud-dialog, .app-dialog) input:enabled:hover { border-color: var(--blue-line); }
+.yorozuya-paper :is(.target-config-panel, .cloud-dialog, .app-dialog) input:enabled:focus {
+    border-color: var(--paper-action);
+    box-shadow: var(--focus-halo);
+}
+.yorozuya-paper :is(.target-config-panel, .cloud-dialog, .app-dialog) input:disabled { background: #f2efe8; color: var(--ink-faint); }
+.yorozuya-paper .app-dialog input.passphrase-input[aria-invalid="true"] { border-color: var(--paper-danger); }
+.yorozuya-paper .config-field .destination-check-action { height: 24px; font-size: 12px; font-weight: 550; }
+.yorozuya-paper .destination-check-action:enabled:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.yorozuya-paper .ssh-auth-card { padding: 12px; border-radius: 11px; }
+.yorozuya-paper .ssh-auth-heading small { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+.yorozuya-paper .ssh-auth-card :is(.ssh-auth-icon, .ssh-auth-status) {
+    color: var(--paper-action);
+    background: var(--paper-action-soft);
+}
+.yorozuya-paper .ssh-auth-status { font-size: 11px; font-weight: 550; }
+.yorozuya-paper .ssh-auth-card:is(.trusted, .connected) :is(.ssh-auth-icon, .ssh-auth-status) {
+    color: var(--paper-success);
+    background: #e0f2e9;
+}
+.yorozuya-paper .ssh-auth-card:is(.host-mismatch, .error) :is(.ssh-auth-icon, .ssh-auth-status) {
+    color: var(--paper-danger);
+    background: #fae2db;
+}
+.yorozuya-paper .ssh-auth-card:is(.untrusted, .authentication-failed, .passphrase-required) :is(.ssh-auth-icon, .ssh-auth-status) {
+    color: var(--paper-warning);
+    background: #f8ead2;
+}
+.ssh-auth-card .ssh-auth-toggle { color: var(--ink-muted); }
+.ssh-auth-card .ssh-auth-toggle:hover { color: var(--paper-action); background: var(--paper-action-soft); }
+.yorozuya-paper .ssh-auth-details button {
+    min-height: var(--compact-height);
+    border-radius: 8px;
+    box-shadow: none;
+    font: 550 12px/18px var(--font-ui);
+}
+.yorozuya-paper .ssh-auth-details :is(.ssh-identity-row, .host-fingerprint-card) { border-radius: 9px; }
+.yorozuya-paper .ssh-candidate-action { color: var(--paper-action); }
+.yorozuya-paper .ssh-candidate-item { padding: 10px 12px; }
+.ssh-import-panel .ssh-candidate-list { gap: 6px; }
+.target-config-actions, .app-dialog-actions { align-items: center; gap: var(--control-gap); }
+.yorozuya-paper :is(.target-config-actions, .app-dialog-actions) button {
+    height: var(--control-height);
+    border: 1px solid var(--outline);
+    border-radius: var(--control-radius);
+    background: var(--surface);
+    color: var(--ink-muted);
+    font: var(--control-font);
+    padding: 0 15px;
+    box-shadow: var(--lift);
+}
+.yorozuya-paper :is(.target-config-actions, .app-dialog-actions) button:enabled:hover {
+    color: var(--paper-action);
+    background: #f3f8fc;
+    border-color: var(--blue-line);
+}
+.yorozuya-paper :is(.target-config-actions, .app-dialog-actions) :is(.primary-button, .app-dialog-confirm) {
+    color: white;
+    background: var(--paper-action);
+    border-color: transparent;
+}
+.yorozuya-paper :is(.target-config-actions, .app-dialog-actions) :is(.primary-button, .app-dialog-confirm):enabled:hover {
+    color: white;
+    background: var(--paper-action-hover);
+    border-color: transparent;
+}
+.yorozuya-paper .target-config-actions .delete-button {
+    color: var(--paper-danger);
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+    padding-inline: 9px;
+}
+.yorozuya-paper .target-config-actions button.delete-button:enabled:hover {
+    color: var(--paper-danger);
+    border-color: #eccdc8;
+    background: #fcecea;
+}
+.yorozuya-paper .app-dialog.danger .app-dialog-actions .app-dialog-confirm {
+    color: white;
+    background: var(--paper-danger);
+    border-color: transparent;
+    box-shadow: none;
+}
+.yorozuya-paper .app-dialog.danger .app-dialog-confirm:enabled:hover { filter: brightness(.92); }
+.yorozuya-paper .app-dialog { grid-template-columns: 36px minmax(0, 1fr); gap: 12px; max-height: 90vh; overflow: auto; }
+.app-dialog .app-dialog-icon { width: 36px; height: 36px; border-radius: 10px; }
+.yorozuya-paper .app-dialog p { font: 13px/1.65 var(--font-ui); overflow-wrap: anywhere; }
+.yorozuya-paper .app-notice { border-radius: 11px; box-shadow: var(--popup-shadow); font: var(--control-font); }
+@media (max-height: 630px) {
+    .yorozuya-paper :is(.target-config-panel, .phone-dialog) { padding: 14px 18px; gap: 10px; }
+    .target-config-panel .target-config-body { gap: 8px; }
+}

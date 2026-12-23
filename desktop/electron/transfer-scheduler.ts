@@ -57,6 +57,18 @@ export class TransferScheduler {
         });
     }
 
+    // Move only pending permits. Preserve relative order and both limits.
+    prioritize(ids: Set<string>) {
+        const first = this.waiters.filter(waiter => ids.has(waiter.taskId));
+        if (!first.length) return false;
+        const rest = this.waiters.filter(waiter => !ids.has(waiter.taskId));
+        this.waiters.length = 0;
+        for (const waiter of first) this.waiters.push(waiter);
+        for (const waiter of rest) this.waiters.push(waiter);
+        this.drain();
+        return true;
+    }
+
     cancel(taskId: string) {
         const index = this.waiters.findIndex(
             (waiter) => waiter.taskId === taskId,

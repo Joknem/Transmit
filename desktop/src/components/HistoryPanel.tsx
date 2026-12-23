@@ -1,257 +1,110 @@
-import { useState } from "react";
-import {
-    ArrowDownLeft,
-    ArrowUpRight,
-    CheckCircle2,
-    Clock3,
-    FolderOpen,
-    History,
-    RotateCw,
-    Trash2,
-    XCircle,
-} from "lucide-react";
-import { relayStatus } from "../transfer-home";
-import { canOpenDownload, type PeerDeliveryStatus, type TransferHistoryItem } from "../../electron/ipc";
-import { formatSize } from "./FilePicker";
+import { useMemo, useState } from "react";
+import { FolderOpen, RotateCcw, RotateCw, ScanSearch, Search, Trash2 } from "lucide-react";
+import type { PeerDeliveryStatus, TransferHistoryItem } from "../../electron/ipc";
+import { groupHistory, deviceKey, day, fileKind } from "../history-model";
+import { DateFilter } from "./DateFilter";
+import { HistoryRows } from "./HistoryRows";
 
 type HistoryPanelProps = {
     entries: TransferHistoryItem[];
     deliveries: PeerDeliveryStatus[];
     isLoading: boolean;
     errorMessage: string | null;
+    onScan: () => void;
+    scanning: boolean;
+    onRelink: (entry: TransferHistoryItem) => void;
     onRefresh: () => void;
     onClear: () => void;
     onOpenLogs: () => void;
     onReveal: (entry: TransferHistoryItem, open?: boolean) => void;
+    receiptId?: string;
     children?: React.ReactNode;
 };
 
 type HistoryFilter = "all" | "send" | "receive" | "complete" | "failed";
 
-function formatHistoryTime(value: string) {
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) {
-        return value;
-    }
-
-    return new Intl.DateTimeFormat("zh-CN", {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-    }).format(date);
-}
-
-function getStatusContent(status: TransferHistoryItem["status"]) {
-    if (status === "complete") {
-        return { label: "已完成", Icon: CheckCircle2 };
-    }
-    if (status === "canceled") {
-        return { label: "已取消", Icon: Clock3 };
-    }
-    return { label: "失败", Icon: XCircle };
-}
-
 export function HistoryPanel({
-    entries,
-    deliveries,
-    isLoading,
-    errorMessage,
-    onRefresh,
-    onClear,
-    onOpenLogs,
-    onReveal,
-    children,
+    entries, deliveries, isLoading, errorMessage, onRefresh, onClear, onOpenLogs, onReveal, children,
+    onScan, scanning, onRelink, receiptId,
 }: HistoryPanelProps) {
+    const [focused, setFocused] = useState(receiptId);
     const [filter, setFilter] = useState<HistoryFilter>("all");
-    const filterOptions: Array<{ id: HistoryFilter; label: string }> = [
-        { id: "all", label: "全部" },
-        { id: "send", label: "发送" },
-        { id: "receive", label: "接收" },
-        { id: "complete", label: "成功" },
-        { id: "failed", label: "未完成" },
+    const [query, setQuery] = useState("");
+    const [date, setDate] = useState("");
+    const [kind, setKind] = useState("");
+    const [device, setDevice] = useState("");
+    const [limit, setLimit] = useState(60);
+    const filtered = !!(query || kind || date || device || filter !== "all");
+    const highlighted = !filtered && focused ? entries.find(item => item.id === focused) : undefined;
+    const devices = useMemo(() => new Map(entries.map(item => [deviceKey(item), item.targetName])), [entries]);
+    const groups = useMemo(() => {
+        const text = query.trim().toLowerCase();
+        const other = groupHistory(entries.filter(item => item !== highlighted &&
+            (!text || [item.fileName, item.destination, item.targetName, item.targetHost, item.localFile]
+                .some(value => value?.toLowerCase().includes(text))) &&
+            (!date || day(item.finishedAt) === date) && (!kind || fileKind(item) === kind) &&
+            (!device || deviceKey(item) === device) &&
+            (filter === "all" || item.direction === filter ||
+                (filter === "failed" ? item.status !== "complete" : item.status === filter))
+        ), deliveries);
+        return highlighted ? [[highlighted], ...other] : other;
+    }, [entries, deliveries, query, date, kind, device, filter, highlighted]);
+    const filterOptions: [HistoryFilter, string][] = [
+        ["all", "全部"], ["send", "发送"], ["receive", "接收"], ["complete", "成功"], ["failed", "未完成"],
     ];
-    const visibleEntries = entries.filter((entry) => {
-        if (filter === "send" || filter === "receive") {
-            return entry.direction === filter;
-        }
-        if (filter === "complete") {
-            return entry.status === "complete";
-        }
-        if (filter === "failed") {
-            return entry.status !== "complete";
-        }
-        return true;
-    });
-
-    return (
-        <section className="content-panel history-panel">
-            <div className="content-header history-header">
-                <div>
-                    <h1 className="page-title">传输记录</h1>
-                </div>
-                <div className="history-actions">
-                    <button
-                        className="history-log-button"
-                        type="button"
-                        onClick={onOpenLogs}
-                    >
-                        <FolderOpen size={16} />
-                        日志
-                    </button>
-                    <button
-                        className="history-refresh-button"
-                        type="button"
-                        onClick={onRefresh}
-                        disabled={isLoading}
-                    >
-                        <RotateCw size={16} />
-                        刷新
-                    </button>
-                    <button
-                        className="history-clear-button"
-                        type="button"
-                        onClick={onClear}
-                        disabled={entries.length === 0}
-                    >
-                        <Trash2 size={16} />
-                        清空
-                    </button>
-                </div>
+    return <section className="content-panel history-panel">
+        <div className="content-header history-header">
+            <h1 className="page-title">传输记录</h1>
+            <div className="history-actions">
+                <button type="button" className="history-log-button" onClick={onScan} disabled={scanning}>
+                    {scanning ? <RotateCw className="history-loading-icon" size={16} /> : <ScanSearch size={16} />}{scanning ? "扫描中…" : "扫描补录"}
+                </button>
+                <button type="button" className="history-log-button" title="打开日志目录" aria-label="打开日志目录" onClick={onOpenLogs}>
+                    <FolderOpen size={16} /></button>
+                <button type="button" className={"history-refresh-button" + (isLoading ? " is-loading" : "")} title="刷新" aria-label="刷新"
+                    onClick={onRefresh} disabled={isLoading}><RotateCw size={16} /></button>
+                <button type="button" className="history-clear-button" title="清空全部记录" aria-label="清空全部记录"
+                    onClick={onClear} disabled={!entries.length || scanning}><Trash2 size={16} /></button>
             </div>
-
-            {children}
-            <div className="history-filters" aria-label="筛选传输记录">
-                {filterOptions.map((option) => (
-                    <button
-                        className={filter === option.id ? "active" : ""}
-                        type="button"
-                        key={option.id}
-                        onClick={() => setFilter(option.id)}
-                    >
-                        {option.label}
-                        {option.id === "all" && <span>{entries.length}</span>}
-                    </button>
-                ))}
+        </div>
+        {children}
+        <div className="record-tools" onChangeCapture={() => setFocused(undefined)}>
+            <div className="history-filters" role="group" aria-label="筛选传输记录">
+                {filterOptions.map(([id, label]) => <button type="button" key={id}
+                    className={filter === id ? "active" : ""} aria-pressed={filter === id}
+                    onClick={() => { setFocused(undefined); setFilter(id); }}>{label}{id === "all" && <span>{entries.length}</span>}</button>)}
             </div>
-
-            {errorMessage && (
-                <div className="history-error" role="alert">
-                    <span>{errorMessage}</span>
-                    <button type="button" onClick={onRefresh}>
-                        重试
-                    </button>
-                </div>
-            )}
-
-            {isLoading && entries.length === 0 && (
-                <div className="history-empty">
-                    <RotateCw className="history-loading-icon" size={24} />
-                    <strong>正在读取记录</strong>
-                </div>
-            )}
-
-            {!isLoading && !errorMessage && entries.length === 0 && (
-                <div className="history-empty">
-                    <span className="history-empty-icon">
-                        <History size={27} />
-                    </span>
-                    <strong className="default-copy">还没有传输记录</strong>
-                    <strong className="yorozuya-copy">
-                        还没有完成过传输委托
-                    </strong>
-                    <span className="default-copy">
-                        完成、失败或取消的任务会出现在这里
-                    </span>
-                    <span className="yorozuya-copy">
-                        每一次发送与接收，都会安静地留在这里
-                    </span>
-                </div>
-            )}
-
-            {!isLoading && entries.length > 0 && visibleEntries.length === 0 && (
-                <div className="history-empty compact">
-                    <strong>没有符合筛选条件的记录</strong>
-                    <button type="button" onClick={() => setFilter("all")}>
-                        查看全部
-                    </button>
-                </div>
-            )}
-
-            {visibleEntries.length > 0 && (
-                <div className="history-list" aria-label="传输历史列表">
-                    {visibleEntries.map((entry) => {
-                        const { label, Icon } = getStatusContent(entry.status);
-                        const receipt = relayStatus(entry, deliveries);
-                        const DirectionIcon =
-                            entry.direction === "receive"
-                                ? ArrowDownLeft
-                                : ArrowUpRight;
-                        return (
-                            <article
-                                className={`history-item ${entry.status}`}
-                                key={entry.id}
-                            >
-                                <span className="history-direction-icon">
-                                    <DirectionIcon size={19} />
-                                </span>
-                                <div className="history-item-main">
-                                    <div className="history-item-title">
-                                        <strong title={entry.fileName}>
-                                            {entry.fileName}
-                                        </strong>
-                                        <span>
-                                            {entry.direction === "receive"
-                                                ? `从 ${entry.targetName} 接收`
-                                                : `发送到 ${entry.targetName}`}
-                                        </span>
-                                    </div>
-                                    <div className="history-item-detail">
-                                        <span>
-                                            {entry.status === "complete"
-                                                ? formatSize(entry.totalBytes)
-                                                : `${formatSize(entry.transferredBytes)} / ${formatSize(entry.totalBytes)}`}
-                                        </span>
-                                        {entry.folderCount && <span>文件夹 · {entry.folderCount} 个文件</span>}
-                                        <i />
-                                        <span>{entry.targetHost}</span>
-                                        {entry.destination && !receipt && (
-                                            <>
-                                                <i />
-                                                <span>{entry.destination}</span>
-                                            </>
-                                        )}
-                                    </div>
-                                    {entry.missing && <p>文件已移动、删除或暂时无法访问</p>}
-                                    {!entry.missing && entry.direction === "receive" && entry.status === "complete" && entry.destination && (
-                                        <div className="received-actions">
-                                            {!entry.folderCount && entry.localFile && canOpenDownload(entry.localFile) && (
-                                                <button type="button" onClick={() => onReveal(entry, true)}>打开文件</button>
-                                            )}
-                                            <button type="button" onClick={() => onReveal(entry)}>{entry.folderCount ? "打开文件夹" : "打开所在文件夹"}</button>
-                                        </div>
-                                    )}
-                                    {entry.errorMessage && (
-                                        <p title={entry.errorMessage}>
-                                            {entry.errorMessage}
-                                        </p>
-                                    )}
-                                </div>
-                                <div className="history-item-state">
-                                    <span className="history-status">
-                                        <Icon size={15} />
-                                        {receipt ?? label}
-                                    </span>
-                                    <time dateTime={entry.finishedAt}>
-                                        {formatHistoryTime(entry.finishedAt)}
-                                    </time>
-                                </div>
-                            </article>
-                        );
-                    })}
-                </div>
-            )}
-        </section>
-    );
+            <div className="record-search"><Search size={15} />
+                <input type="search" aria-label="搜索文件、设备或路径" placeholder="搜索文件、设备或路径" value={query}
+                    onChange={event => setQuery(event.target.value)} />
+            </div>
+            <select aria-label="设备" title={devices.get(device) ?? "全部设备"} value={device} data-selected={!!device} onChange={event => setDevice(event.target.value)}>
+                <option value="">全部设备</option>
+                {[...devices].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <select aria-label="类型" value={kind} data-selected={!!kind} onChange={event => setKind(event.target.value)}>
+                <option value="">全部类型</option>
+                {["图片", "视频", "文档", "压缩包", "文件夹", "其他"].map(type => <option key={type}>{type}</option>)}
+            </select>
+            <DateFilter value={date} onChange={value => { setFocused(undefined); setDate(value); }} />
+            <button type="button" className="reset-records" title="重置筛选" aria-label="重置筛选"
+                disabled={!filtered && !focused} onClick={() => {
+                    setFocused(undefined); setQuery(""); setDate(""); setKind(""); setDevice(""); setFilter("all");
+                }}><RotateCcw size={15} /></button>
+        </div>
+        {errorMessage && <div className="history-error" role="alert">{errorMessage}</div>}
+        {focused && !isLoading && !errorMessage && !filtered && (
+            <div className="receipt-context" role="status">
+                {highlighted ? "无法定位文件，已置顶对应记录" : "接收记录已清除或不可用"}
+                <button type="button" onClick={() => setFocused(undefined)}>返回全部</button>
+            </div>
+        )}
+        <div className="record-list" aria-label="传输历史列表">
+            {groups.slice(0, limit).map(items => <HistoryRows key={items[0].id} highlighted={items[0] === highlighted} items={items} deliveries={deliveries}
+                onReveal={onReveal} onRelink={onRelink} />)}
+            {groups.length > limit && <button type="button" className="more-records"
+                onClick={() => setLimit(limit + 60)}>显示更多</button>}
+            {!groups.length && <p className="record-empty">{isLoading ? "加载中…" : "暂无相关记录"}</p>}
+        </div>
+    </section>;
 }

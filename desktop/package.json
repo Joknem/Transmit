@@ -1,7 +1,7 @@
 {
   "name": "transmit-desktop",
   "productName": "Transmit",
-  "version": "0.6.0",
+  "version": "0.9.1",
   "description": "A personal cross-platform SSH file transfer app.",
   "author": "joknem",
   "private": true,
@@ -40,7 +40,9 @@
     "concurrently": "^10.0.0",
     "electron": "^42.7.0",
     "electron-builder": "^26.15.7",
+    "jsdom": "^26.1.0",
     "nodemon": "^3.1.14",
+    "pdfjs-dist": "^5.7.284",
     "qrcode.react": "^4.2.0",
     "typescript": "^6.0.3",
     "vite": "^8.0.14",

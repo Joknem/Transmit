@@ -1,9 +1,8 @@
-.phone-card svg { color: #266d64; background: #e3f2ee; }
-.phone-card { border-style: solid; background: var(--surface); color: #22675e; border-color: #cbded9; }
-.phone-card:hover { background: #f0f9f6; border-color: #74a69e; }
 .phone-dialog {
     width: min(494px, 96vw);
-    max-height: 96vh;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 16px 20px;
     border: 1px solid var(--paper-line);
     border-radius: 19px;
@@ -20,21 +19,22 @@
     gap: 9px;
 }
 .phone-dialog header { font-size: 16px; color: var(--paper-action); }
-.phone-dialog button, .phone-dialog select {
+.phone-dialog button {
+    height: var(--control-height);
+    justify-content: center;
     border: 1px solid var(--paper-line);
     border-radius: 9px;
-    padding: 7px 12px;
-    font: 550 13px var(--font-ui);
+    padding: 0 12px;
+    font: var(--control-font);
     cursor: pointer;
     color: var(--paper-action);
     background: white;
     white-space: nowrap;
 }
 .phone-dialog header button { margin-left: auto; padding: 6px; background: transparent; border: 0; }
-.phone-dialog button:hover { background: var(--paper-action-soft); }
+.phone-dialog :where(header, footer, .phone-actions, .phone-center, .cloud-line, .phone-pair) button:enabled:hover, .phone-dialog .add-cloud-phone:enabled:hover { background: var(--paper-action-soft); }
 .phone-dialog button.allow { background: var(--paper-action); color: white; }
-.phone-dialog button.allow:hover { background: var(--paper-action-hover); }
-.phone-dialog button:disabled { opacity: .6; }
+.phone-dialog button.allow:enabled:hover { background: var(--paper-action-hover); }
 .phone-dialog select { width: 100%; overflow: hidden; text-overflow: ellipsis; margin-top: 8px; }
 .phone-pair { gap: 20px; padding: 14px 0 16px; }
 .phone-pair > svg { flex: none; border: 1px solid #e0e6ea; border-radius: 14px; }
@@ -50,7 +50,7 @@
 .phone-dialog footer { padding: 9px 12px; font-size: 12px; background: #f4f3ee; border-radius: 9px; }
 .phone-dialog footer span, .phone-filename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .phone-dialog footer span { flex: 1; overflow-wrap: anywhere; white-space: normal; }
-.phone-dialog footer button { height: 28px; font-size: 12px; padding-inline: 9px; }
+.phone-dialog footer button { height: var(--compact-height); font-size: 12px; padding-inline: 9px; }
 .phone-dialog .phone-warning { display: block; text-align: center; color: var(--ink-faint); margin-top: 10px; }
 .phone-dialog progress { width: 90%; height: 9px; accent-color: var(--paper-action); }
 .phone-dialog [role="alert"] { color: var(--paper-danger); text-align: center; }
@@ -60,14 +60,28 @@
     .phone-center { padding-block: 9px; gap: 6px; }
 }
 
-.phone-tabs { display: flex; gap: 4px; margin-top: 10px; padding: 3px; background: #eeede7; border-radius: 10px; }
-.phone-tabs button { flex: 1; justify-content: center; border: 0; background: transparent; color: var(--ink-muted); }
-.phone-tabs button[aria-pressed] { color: var(--paper-action); background: white; box-shadow: var(--lift); }
+.phone-tabs { margin-top: 12px; }
+.phone-tabs button { flex: 1; }
 .cloud-line { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
 .cloud-line strong { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.cloud-line button { font-size: 12px; padding: 5px 9px; }
+.cloud-line button { height: var(--compact-height); font-size: 12px; padding: 0 9px; }
 .cloud-phone { background: #edf6f2; border-radius: 9px; padding: 9px 12px; }
 .cloud-phone > svg { color: var(--paper-success); }
 .cloud-dialog .add-cloud-phone { margin: 12px 0; width: 100%; justify-content: center; border-style: dashed; }
 .cloud-dialog input { width: 90%; padding: 10px; border-radius: 8px; border: 1px solid var(--outline); }
 .cloud-dialog footer { margin-top: 6px; }
+
+.phone-dialog .phone-warning { line-height: 1.6; }
+.phone-dialog .cloud-address { display: flex; gap: 10px; align-items: center; margin: 0 0 10px; }
+.cloud-address strong { color: var(--ink); font: 500 13px/20px var(--font-mono); user-select: text; overflow-wrap: anywhere; }
+.phone-center strong, .phone-center p, .phone-pair p, .phone-dialog [role="alert"] { overflow-wrap: anywhere; max-width: 100%; }
+.phone-center p { text-align: center; }
+.cloud-line small { white-space: nowrap; }
+.cloud-phone { flex-wrap: wrap; }
+.cloud-phone strong { min-width: 100px; }
+.cloud-line button[aria-label] { width: var(--compact-height); padding: 0; }
+.phone-dialog :is(.cloud-phone, .phone-actions) .danger { color: var(--paper-danger); border-color: #edcbc6; }
+.phone-dialog button.danger:enabled:hover { background: #fcecea; }
+.cloud-line .connected { color: var(--paper-success); }
+.phone-dialog footer { gap: 8px; }
+.phone-dialog footer svg { flex: none; }

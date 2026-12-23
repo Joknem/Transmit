@@ -1,3 +1,4 @@
+import type { NotifyReceived } from "./receive-notice.js";
 import { app, dialog, ipcMain, type BrowserWindow } from "electron";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -62,7 +63,7 @@ async function resolveSources(custom: DirectSettings[]) {
 
 export function registerDirectInbox(ops: {
     stopping: () => boolean;
-    notify: (count: number) => void;
+    notify: NotifyReceived;
     track: <T>(operation: () => Promise<T>) => Promise<T>;
 }) {
     const lock = new AsyncMutex();
@@ -80,12 +81,12 @@ export function registerDirectInbox(ops: {
                 continue;
             }
             try {
-                result.received += await collectDirectReceipts(source.inbox, peer, recordDirectHistory);
+                result.received += await collectDirectReceipts(source.inbox, peer,
+                    items => recordDirectHistory(items, ops.notify));
             } catch {
                 source.error = "无法读取直传回执或保存历史，请检查目录及写入权限";
             }
         }
-        if (result.received) ops.notify(result.received);
         return result;
     }
 

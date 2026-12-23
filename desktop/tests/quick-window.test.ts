@@ -16,7 +16,7 @@ const { handlers, win, shortcut, emptyIcon, tray } = vi.hoisted(() => ({
         isFullScreen: vi.fn(() => false),
         isMaximized: vi.fn(() => false),
         getNormalBounds: vi.fn(() => ({ x: 100, y: 120, width: 960, height: 740 })),
-        setMinimumSize: vi.fn(),
+        setMinimumSize: vi.fn(), setProgressBar: vi.fn(),
         setSize: vi.fn(),
         setBounds: vi.fn(),
         center: vi.fn(),
@@ -28,18 +28,49 @@ const { handlers, win, shortcut, emptyIcon, tray } = vi.hoisted(() => ({
 
 vi.mock("electron", () => ({
     BrowserWindow: { fromWebContents: () => win, getAllWindows: () => [win] },
+    screen: {
+        getDisplayNearestPoint: () => ({ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+        getCursorScreenPoint: () => ({ x: 550, y: 350 }),
+        getDisplayMatching: () => ({ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+        on: vi.fn(), off: vi.fn(),
+    },
     globalShortcut: shortcut,
-    ipcMain: { handle: (key: string, callback: (event: object, value: unknown) => boolean) =>
+    ipcMain: { on: (key: string, callback: (event: object, value: unknown) => boolean) => handlers.set(key, callback), handle: (key: string, callback: (event: object, value: unknown) => boolean) =>
         handlers.set(key, callback) },
     Tray: class { constructor() { return tray; } },
     nativeImage: { createFromPath: () => ({ isEmpty: emptyIcon, resize: vi.fn() }) },
     Menu: { buildFromTemplate: vi.fn() },
 }));
 
+import { decodeLayout, fitWindow, quickHeight } from "../electron/window-layout";
 import { attachQuickWindow, restoreWindow } from "../electron/quick-window";
 import { normalizeShortcut, recordShortcut, shortcutLabel } from "../electron/shortcut";
 
 describe("快速发送窗口", () => {
+    it("按可用屏幕限制位置，快速窗口高度封顶，忽略损坏的配置", () => {
+        const area = { x: -1280, y: 0, width: 1280, height: 720 };
+        const saved = { x: 2300, y: 200, width: 530, height: 600 };
+        expect(fitWindow(area, saved, 530, 600)).toEqual({ x: -530, y: 120, width: 530, height: 600 });
+        expect(fitWindow(area, undefined, 1920, 1080)).toEqual(area);
+        expect(decodeLayout("invalid")).toEqual({ quick: {} });
+        expect(decodeLayout(JSON.stringify({ quick: { 1: saved, 2: { width: -1 } } }))).toEqual({ quick: { 1: saved } });
+        expect(quickHeight(0, 0, false)).toBeLessThan(quickHeight(1, 0, false));
+        expect(quickHeight(40, 300, false)).toBe(quickHeight(5, 64, false));
+        expect(quickHeight(0, 0, true)).toBeGreaterThanOrEqual(450);
+    });
+
+    it("系统进度只接受有限范围内的值与合法状态，完成时清除", () => {
+        const update = handlers.get("window:progress")!;
+        update({}, { mode: "normal", value: 1.2 });
+        update({}, { mode: "normal", value: NaN });
+        update({}, { mode: "unknown", value: .5 });
+        expect(win.setProgressBar).not.toHaveBeenCalled();
+        update({}, { mode: "normal", value: .5 });
+        expect(win.setProgressBar).toHaveBeenLastCalledWith(.5, { mode: "normal" });
+        update({}, { mode: "none", value: 0 });
+        expect(win.setProgressBar).toHaveBeenLastCalledWith(-1, { mode: "none" });
+    });
+
     it("收起时保留托盘和快捷键，明确退出才销毁", () => {
         let quitting = false;
         attachQuickWindow(win as unknown as Parameters<typeof attachQuickWindow>[0], () => quitting);
@@ -123,7 +154,7 @@ describe("快速发送窗口", () => {
         expect(compact({}, true)).toBe(true);
         expect(compact({}, true)).toBe(true);
         expect(win.unmaximize).toHaveBeenCalledOnce();
-        expect(win.setSize).toHaveBeenCalledOnce();
+        expect(win.setBounds).toHaveBeenLastCalledWith({ x: 710, y: 388, width: 500, height: 304 });
         expect(compact({}, false)).toBe(false);
         expect(win.setBounds).toHaveBeenCalledWith(win.getNormalBounds());
         expect(win.maximize).toHaveBeenCalledOnce();
@@ -131,11 +162,11 @@ describe("快速发送窗口", () => {
 
     it("全屏或无效 IPC 参数不会调整窗口", () => {
         const compact = handlers.get("window:compact")!;
-        win.setSize.mockClear();
+        win.setBounds.mockClear();
         win.isFullScreen.mockReturnValueOnce(true);
         expect(compact({}, true)).toBe(false);
         expect(compact({}, "true")).toBe(false);
-        expect(win.setSize).not.toHaveBeenCalled();
+        expect(win.setBounds).not.toHaveBeenCalled();
     });
 
     it("支持 Mac 和 Windows 录入快捷键，同时兼容旧配置", () => {

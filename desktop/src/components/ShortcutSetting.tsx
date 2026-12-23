@@ -17,7 +17,7 @@ export function ShortcutSetting({ shortcut, busy, onChange }: {
                 <strong>全局快捷键</strong>
                 <small>{invalid ? "请使用组合键，主键可用字母、数字、空格或 F1–F12" :
                     listening ? "按下新组合键，Esc 取消" :
-                    "按一次呼出快速发送，再按一次收起或返回原页面"}</small>
+                    "呼出或收起快速发送窗口"}</small>
             </div>
             <button type="button" disabled={busy} className="record-shortcut"
                 title="点击录制新组合键"

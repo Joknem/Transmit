@@ -348,7 +348,21 @@ function createIcns(imagesBySize) {
     return Buffer.concat([header, ...chunks]);
 }
 
+function exportMobileIcons(source) {
+    const directory = path.resolve(__dirname, "../../src/mobile/public/assets");
+    fs.mkdirSync(directory, { recursive: true });
+    for (const size of [192, 512]) {
+        const icon = encodeRgbaPng(resizeRgba(source, size));
+        assertPngSize(icon, size);
+        fs.writeFileSync(path.join(directory, `transmit-v1-${size}.png`), icon);
+    }
+}
+
 function main() {
+    if (process.argv.includes("--mobile")) {
+        exportMobileIcons(decodeRgbaPng(fs.readFileSync(path.join(outputDirectory, "icon.png"))));
+        return;
+    }
     const edgePath = findEdge();
     if (!edgePath) {
         throw new Error(
@@ -376,6 +390,7 @@ function main() {
             1024,
         );
         const decodedSource = decodeRgbaPng(sourcePng);
+        exportMobileIcons(decodedSource);
         const imagesBySize = new Map([
             [1024, sourcePng],
             ...iconSizes.map((size) => [

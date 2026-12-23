@@ -6,7 +6,8 @@ import type {
     PeerSyncResult,
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
-    CaptureClipboardImageResponse,
+    RemotePreviewResponse,
+    CaptureClipboardResponse,
     ClearTransferHistoryResponse,
     CreateTargetRequest,
     CreateTargetResponse,
@@ -35,6 +36,7 @@ import type {
     SshAuthenticationResponse,
     TransferControlRequest,
     TransferControlResponse,
+    HistoryFocus,
     TransferHistoryItem,
     TransferProgressEvent,
     SshIdentityAccessResponse,
@@ -49,6 +51,11 @@ declare global {
     interface Window {
         transmit?: {
             version: string;
+            inbox: (action: import("../electron/ipc").InboxAction) => Promise<import("../electron/ipc").InboxReport>;
+            thumbnail: (id: string) => Promise<string | undefined>;
+            relink: (id: string) => Promise<boolean | null>;
+            onHistoryChanged: (callback: () => void) => () => void;
+            sendPhone: (request: import("../electron/ipc").PhoneSendRequest) => Promise<import("../electron/ipc").SendFilesResponse>;
             cloud: (action: import("../electron/ipc").CloudAction) => Promise<import("../electron/ipc").CloudStatus>;
             onCloud: (callback: (state: import("../electron/ipc").CloudStatus) => void) => () => void;
             phoneTransfer: (action: import("../electron/ipc").PhoneAction) => Promise<import("../electron/ipc").PhoneState>;
@@ -61,10 +68,13 @@ declare global {
             peerRoute: (id: string) => Promise<PeerRoute | null>;
             relayFiles: (request: SendFilesRequest) => Promise<SendFilesResponse>;
             syncPeer: (key?: string) => Promise<PeerSyncResult>;
+            layoutQuick: (data: import("../electron/ipc").QuickLayout) => void;
+            taskProgress: (data: import("../electron/ipc").TaskProgress) => void;
+            copyText: (value: string) => Promise<boolean>;
             setCompact: (value: boolean) => Promise<boolean>;
             setQuickShortcut: (value: import("../electron/ipc").QuickShortcut) => Promise<boolean>;
             onRequestMode: (callback: (compact: boolean) => void) => () => void;
-            onShowHistory: (callback: () => void) => () => void;
+            onShowHistory: (callback: (focus: HistoryFocus) => void) => () => void;
             onPeerIncoming: (callback: (request: DownloadFilesRequest) => void) => () => void;
             platform: string;
             listTargets: () => Promise<Device[]>;
@@ -73,7 +83,7 @@ declare global {
             pickFolders: () => Promise<string[]>;
             accessDownload: (id: string, open: boolean) => Promise<OpenLocalPathResponse>;
             pickFiles: (request?: PickFilesRequest) => Promise<PickedFile[]>;
-            captureClipboardImage: () => Promise<CaptureClipboardImageResponse>;
+            captureClipboard: () => Promise<CaptureClipboardResponse>;
             getPathForFile: (file: File) => string;
             inspectDroppedPaths: (
                 request: InspectDroppedPathsRequest,
@@ -104,6 +114,8 @@ declare global {
                 request: PrepareRemoteDestinationRequest,
             ) => Promise<PrepareRemoteDestinationResponse>;
             sendFiles: (request: SendFilesRequest) => Promise<SendFilesResponse>;
+            cancelRemotePreview: () => Promise<void>;
+            previewRemoteFile: (request: BrowseRemoteDirectoryRequest) => Promise<RemotePreviewResponse>;
             browseRemoteDirectory: (
                 request: BrowseRemoteDirectoryRequest,
             ) => Promise<BrowseRemoteDirectoryResponse>;
@@ -118,6 +130,7 @@ declare global {
             downloadFiles: (
                 request: DownloadFilesRequest,
             ) => Promise<DownloadFilesResponse>;
+            prioritizeTransfer: (request: TransferControlRequest) => Promise<TransferControlResponse>;
             pauseTransfer: (
                 request: TransferControlRequest,
             ) => Promise<TransferControlResponse>;

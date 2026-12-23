@@ -5,7 +5,7 @@ import type { PickedFilePayload } from "./ipc.js";
 
 const CLIPBOARD_IMAGE_DIRECTORY = "clipboard-images";
 const CLIPBOARD_IMAGE_FILE_PATTERN =
-    /^clipboard-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/;
+    /^clipboard-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|txt)$/;
 const PNG_SIGNATURE = Buffer.from([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
@@ -144,13 +144,25 @@ export async function captureClipboardImage(
         throw new TypeError("剪贴板图片时间无效。");
     }
 
+    return writeClipboardFile(userDataPath, png, formatClipboardImageName(capturedAt), "png");
+}
+
+export async function captureClipboardText(text: string, userDataPath: string) {
+    if (!text.trim()) throw new Error("剪贴板中没有可发送的内容");
+    if (Buffer.byteLength(text) > 1024 * 1024) throw new Error("剪贴板文字超过 1 MB，请保存为文件后再发送");
+    const label = /^https?:\/\/\S+$/i.test(text.trim()) ? "链接" : "文本";
+    const name = formatClipboardImageName(new Date()).replace("图片", label).replace(".png", ".txt");
+    return writeClipboardFile(userDataPath, Buffer.from(text), name, "txt");
+}
+
+async function writeClipboardFile(userDataPath: string, content: Buffer, name: string, ext: "png" | "txt"): Promise<PickedFilePayload> {
     const directoryPath = await ensureClipboardImageDirectory(userDataPath);
     for (let attempt = 0; attempt < 8; attempt += 1) {
         const id = crypto.randomUUID();
-        const filePath = path.join(directoryPath, `clipboard-${id}.png`);
+        const filePath = path.join(directoryPath, `clipboard-${id}.${ext}`);
 
         try {
-            await fs.writeFile(filePath, png, {
+            await fs.writeFile(filePath, content, {
                 flag: "wx",
                 mode: 0o600,
             });
@@ -170,10 +182,10 @@ export async function captureClipboardImage(
 
             return {
                 id,
-                name: formatClipboardImageName(capturedAt),
+                name,
                 size: stat.size,
                 path: filePath,
-                type: "image/png",
+                type: ext === "png" ? "image/png" : "text/plain",
                 modifiedAt: stat.mtime.toISOString(),
             };
         } catch (error) {

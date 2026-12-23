@@ -1,15 +1,12 @@
+import { contextMenu, copyAction } from "./DeskOverlays";
+import { FileLabel, FileGlyph } from "./FileLabel";
 import type { PickedFile } from "../types";
 import {
     ChevronDown, FilePlus2, Folder, FolderPlus, LoaderCircle, Monitor,
-    Plus, Trash2, UploadCloud, X,
-    File as FileIcon,
-    FileArchive,
-    FileText,
-    Image,
-    Music,
-    Video,
+    Plus, Trash2, X,
+    FileText, Image,
 } from "lucide-react";
-import { useRef, type DragEvent } from "react";
+import { useRef, useState, type DragEvent } from "react";
 import sadaharu from "../assets/yorozuya/sadaharu.png";
 import type { FilePickerLocation } from "../../electron/ipc";
 
@@ -63,8 +60,8 @@ function LocationPicker({ onOpenFilePicker }: Pick<PickerActions, "onOpenFilePic
     return (
         <>
             <button type="button" popoverTarget="location-menu" className="location-trigger"
-                aria-label="从常用位置选择文件">
-                常用位置 <ChevronDown size={14} />
+                aria-label="从常用位置选择文件" title="常用位置">
+                <ChevronDown size={14} />
             </button>
             <div id="location-menu" popover="auto" ref={menu} role="group" aria-label="常用位置"
                 onToggle={(event) => {
@@ -93,17 +90,17 @@ function LocationPicker({ onOpenFilePicker }: Pick<PickerActions, "onOpenFilePic
 function DropZone({ onOpenFilePicker, onOpenFolder, recipient, needsRecipient }:
     PickerActions & Pick<FilePickerAreaProps, "recipient" | "needsRecipient">) {
     return (
-        <div className="landing-zone">
-            <span className="upload-mark"><UploadCloud size={32} strokeWidth={1.7} /></span>
-            <strong>{recipient ? <>拖入文件，发送给 <em>{recipient}</em></> : needsRecipient ? "请选择接收设备，或将文件拖到设备上" : "拖入文件或文件夹"}</strong>
+        <div className="landing-zone" aria-label={recipient ? "发送到 " + recipient : needsRecipient ? "请选择接收设备" : "拖入文件"}>
             <div className="pick-actions">
-                <button className="primary" type="button" onClick={() => onOpenFilePicker()}>
-                    <FilePlus2 size={16} />选择文件
-                </button>
+                <div className="split-pick">
+                    <button className="primary" type="button" onClick={() => onOpenFilePicker()}
+                        title={`可拖入文件或按 ${window.transmit?.platform === "darwin" ? "⌘ V" : "Ctrl + V"} 粘贴文件、文件夹、图片或文字`}>
+                        <FilePlus2 size={16} />选择文件
+                    </button>
+                    <LocationPicker onOpenFilePicker={onOpenFilePicker} />
+                </div>
                 <button type="button" onClick={onOpenFolder}><FolderPlus size={16} />选择文件夹</button>
-                <LocationPicker onOpenFilePicker={onOpenFilePicker} />
             </div>
-            <small><kbd>{window.transmit?.platform === "darwin" ? "⌘ V" : "Ctrl + V"}</kbd> 粘贴图片 · 拖到设备可直接发送</small>
             <img className="home-mascot" alt="" draggable={false} src={sadaharu} />
         </div>
     );
@@ -122,50 +119,6 @@ export function formatSize(size: number) {
     if (size < 1024 * 1024 * 1024 * 1024) {
         return `${(size / 1024 / 1024 / 1024).toFixed(1)}GB`;
     } else return `${(size / 1024 / 1024 / 1024 / 1024).toFixed(1)}TB`;
-}
-
-function getFileIcon(file: PickedFile, size = 40) {
-    const fileName = file.name.toLowerCase();
-    if (
-        file.type?.startsWith("image/") ||
-        [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].some((suffix) =>
-            fileName.endsWith(suffix),
-        )
-    ) {
-        return <Image size={size} />;
-    }
-    if (file.type?.startsWith("video/")) {
-        return <Video size={size} />;
-    }
-    if (
-        [".mp4", ".mov", ".avi", ".mkv", ".webm"].some((suffix) =>
-            fileName.endsWith(suffix),
-        )
-    ) {
-        return <Video size={size} />;
-    }
-    if (
-        file.type?.startsWith("audio/") ||
-        [".mp3", ".wav", ".flac", ".aac", ".m4a"].some((suffix) =>
-            fileName.endsWith(suffix),
-        )
-    ) {
-        return <Music size={size} />;
-    }
-    if (
-        [".zip", ".rar", ".7z", ".tar", ".gz"].some((suffix) =>
-            fileName.endsWith(suffix),
-        )
-    ) {
-        return <FileArchive size={size} />;
-    }
-    if (
-        [".md", ".txt", ".pdf", ".doc", ".docx"].some((suffix) =>
-            fileName.endsWith(suffix),
-        )
-    ) {
-        return <FileText size={size} />;
-    } else return <FileIcon size={size} />;
 }
 
 function PickedFileList({
@@ -277,13 +230,17 @@ function PickedFileList({
                         <div
                             key={group.id}
                             className="picked-file-row is-folder"
+                            onContextMenu={event => contextMenu(event, [
+                                copyAction("复制文件夹名称", group.name),
+                                { label: "从清单移除", danger: true, run: () => onRemove(group.files.map(file => file.id)) },
+                            ])}
                             title={`${group.name} · ${group.files.length} 个文件`}
                         >
                             <span className="picked-file-row-icon picked-folder-icon">
-                                <Folder size={21} />
+                                <FileGlyph name={group.name} folder size={21} />
                             </span>
                             <span className="picked-file-row-copy">
-                                <strong>{group.name}</strong>
+                                <strong><FileLabel name={group.name} /></strong>
                                 <small>{group.files.length} 个文件</small>
                             </span>
                             <span className="picked-file-row-size">
@@ -312,12 +269,17 @@ function PickedFileList({
                             key={file.id}
                             className="picked-file-row"
                             title={file.name}
+                            onContextMenu={event => contextMenu(event, [
+                                copyAction("复制文件名", file.name),
+                                copyAction("复制完整路径", file.path),
+                                { label: "从清单移除", danger: true, run: () => onRemove([file.id]) },
+                            ])}
                         >
                             <span className="picked-file-row-icon">
-                                {file.preview ? <img src={file.preview} alt="" /> : getFileIcon(file, 21)}
+                                {file.preview ? <img src={file.preview} alt="" /> : <FileGlyph name={file.name} mime={file.type} size={21} />}
                             </span>
                             <span className="picked-file-row-copy">
-                                <strong>{file.name}</strong>
+                                <strong><FileLabel name={file.name} /></strong>
                             </span>
                             <span className="picked-file-row-size">
                                 {formatSize(file.size)}
@@ -350,6 +312,7 @@ export function FilePickerArea({
     onFilesDragEnd,
     isInspecting = false,
 }: FilePickerAreaProps) {
+    const [over, setOver] = useState(0);
     const folderGroupIds = new Set(
         pickedFiles.flatMap((file) =>
             file.folderGroupId ? [file.folderGroupId] : [],
@@ -380,11 +343,16 @@ export function FilePickerArea({
                     : `file-picker-area has-files ${fileListDensity}`
             }
             aria-busy={isInspecting}
+            data-over={over > 0}
+            data-drop-label={over > 1 ? `松开添加 ${over} 项` : "松开添加文件"}
+            onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setOver(0); }}
             onDrop={(event) => {
+                setOver(0);
                 void handleDrop(event);
             }}
             onDragOver={(event) => {
                 event.preventDefault();
+                if (event.dataTransfer.types.includes("Files")) setOver(event.dataTransfer.items.length || 1);
             }}
         >
             {pickedFiles.length === 0 ? (

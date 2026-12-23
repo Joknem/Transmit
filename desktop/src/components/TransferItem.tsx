@@ -1,6 +1,9 @@
+import { contextMenu, copyAction } from "./DeskOverlays";
+import { FileLabel, FileGlyph } from "./FileLabel";
 import type { LucideIcon } from "lucide-react";
 import {
     AlertTriangle,
+    ArrowUpToLine,
     Check,
     FolderOpen,
     LoaderCircle,
@@ -40,6 +43,7 @@ export type TransferItemData = {
 
 type TransferItemProps = {
     transfer: TransferItemData;
+    onPrioritize?: (ids: string[]) => void;
     onPause: (id: string) => void;
     onResume: (id: string) => void;
     onCancel: (id: string) => void;
@@ -49,13 +53,13 @@ type TransferItemProps = {
 
 export function TransferItem({
     transfer,
+    onPrioritize,
     onPause,
     onResume,
     onCancel,
     onRemove,
     onOpenLocation,
 }: TransferItemProps) {
-    const Icon = transfer.icon;
     const isComplete = transfer.status === "complete";
     const isFailed = transfer.status === "failed";
     const isCanceled = transfer.status === "canceled";
@@ -104,6 +108,17 @@ export function TransferItem({
 
     return (
         <article
+            onContextMenu={event => contextMenu(event, [
+                !isRecovering && !isDiscarding && transfer.status === "waiting" && !!onPrioritize &&
+                    { label: "优先传输", run: () => onPrioritize([transfer.id]) },
+                transfer.status === "running" && { label: "暂停", run: () => onPause(transfer.id) },
+                (isPaused || isInterrupted && canRecover) && !isRecovering && !isDiscarding &&
+                    { label: "继续传输", run: () => onResume(transfer.id) },
+                isComplete && transfer.direction === "receive" && transfer.targetDest &&
+                    { label: "打开保存位置", run: () => onOpenLocation?.(transfer.targetDest!) },
+                copyAction("复制文件名", transfer.fileName),
+                (isFailed || isCanceled || isComplete) && { label: "从队列移除", run: () => onRemove(transfer.id) },
+            ])}
             className={`transfer-item ${transfer.status}${
                 isRecovering ? " is-recovering" : ""
             }${
@@ -111,13 +126,13 @@ export function TransferItem({
             }`}
         >
             <span className={`file-icon ${transfer.color}`}>
-                <Icon size={24} strokeWidth={2} />
+                <FileGlyph name={transfer.fileName} size={22} />
             </span>
 
             <div className="transfer-content">
                 <div className="file-meta">
                     <strong title={transfer.fileName}>
-                        {transfer.fileName}
+                        <FileLabel name={transfer.fileName} />
                     </strong>
                     <span
                         className={
@@ -154,6 +169,12 @@ export function TransferItem({
                     {progressDetail}
                 </span>
                 <div className="row-actions">
+                    {onPrioritize && transfer.status === "waiting" && !isRecovering && !isDiscarding && (
+                        <button className="round-button" type="button" title="优先传输" aria-label="优先传输"
+                            onClick={() => onPrioritize([transfer.id])}>
+                            <ArrowUpToLine size={16} />
+                        </button>
+                    )}
                     {isDiscarding ? (
                         <span
                             className="recovery-indicator discarding-indicator"
@@ -248,6 +269,7 @@ export function TransferItem({
                                 <button
                                     className="round-button"
                                     type="button"
+                                    title="暂停传输"
                                     aria-label="暂停传输"
                                     onClick={() => onPause(transfer.id)}
                                 >
@@ -258,6 +280,7 @@ export function TransferItem({
                                 <button
                                     className="round-button"
                                     type="button"
+                                    title="继续传输"
                                     aria-label="继续传输"
                                     onClick={() => onResume(transfer.id)}
                                 >
@@ -267,6 +290,7 @@ export function TransferItem({
                             <button
                                 className="round-button danger"
                                 type="button"
+                                title="取消传输"
                                 aria-label="取消传输"
                                 onClick={() => onCancel(transfer.id)}
                             >

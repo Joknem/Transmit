@@ -41,7 +41,8 @@ async function receipt(items: unknown[], name = "a".repeat(64) + ".json") {
 }
 
 it("单独设置收件目录，无需中转服务器，拒绝未登记的设备", async () => {
-    registerDirectInbox({ stopping: () => false, track: (fn) => fn(), notify: vi.fn() });
+    const notify = vi.fn();
+    registerDirectInbox({ stopping: () => false, track: (fn) => fn(), notify });
     await writeDeviceConfig({ version: 1, targets: [
         { ...peer, type: "pc", source: "manual", hostKeyFingerprint: "SHA256:test" },
     ] });
@@ -51,6 +52,10 @@ it("单独设置收件目录，无需中转服务器，拒绝未登记的设备"
     await receipt([{ name: "实验.txt", size: 3 }]);
     expect((await invoke("direct:scan")).received).toBe(1);
     expect(await listTransferHistory()).toMatchObject([{ direction: "receive", fileName: "实验.txt" }]);
+    expect(notify).toHaveBeenCalledWith(await listTransferHistory());
+    await receipt([{ name: "实验.txt", size: 3 }]);
+    expect((await invoke("direct:scan")).received).toBe(0);
+    expect(notify).toHaveBeenCalledTimes(1);
     expect(await invoke("direct:configure", peer.id, true)).toEqual({ sources: [], received: 0 });
 });
 
@@ -131,4 +136,16 @@ it("历史写入失败时保留回执，重试成功后只消费一次", async (
     expect(await commit()).toBe(1);
     expect(await commit()).toBe(0);
     expect(await listTransferHistory()).toHaveLength(1);
+});
+
+it("部分文件稍晚出现时不丢弃同批回执，也不重复登记已入库的文件", async () => {
+    await prepareDirectInbox(state.inbox);
+    await fs.writeFile(path.join(state.inbox, "a.jpg"), "abc");
+    const marker = await receipt([{ name: "a.jpg", size: 3 }, { name: "b.jpg", size: 3 }]);
+    expect(await commit()).toBe(1);
+    expect(await commit()).toBe(0);
+    await fs.writeFile(path.join(state.inbox, "b.jpg"), "xyz");
+    expect(await commit()).toBe(1);
+    expect(await listTransferHistory()).toHaveLength(2);
+    await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
 });

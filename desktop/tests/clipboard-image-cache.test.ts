@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     captureClipboardImage,
+    captureClipboardText,
     cleanupClipboardImageCache,
     type ClipboardNativeImageLike,
 } from "../electron/clipboard-image-cache.js";
@@ -260,4 +261,19 @@ describe("cleanupClipboardImageCache", () => {
             cleanupClipboardImageCache(userDataPath, [], -1),
         ).rejects.toBeInstanceOf(RangeError);
     });
+});
+
+it("文字和链接只生成 UTF-8 文件，限制大小并沿用缓存清理和恢复保护", async () => {
+    const directory = await createTemporaryDirectory();
+    const text = await captureClipboardText("实验\r\n数据", directory);
+    const link = await captureClipboardText("https://example.org/document", directory);
+    expect(text.name).toMatch(/^粘贴文本-.*\.txt$/);
+    expect(link.name).toMatch(/^粘贴链接-.*\.txt$/);
+    expect(await fs.readFile(text.path, "utf8")).toBe("实验\r\n数据");
+    await expect(captureClipboardText(" ", directory)).rejects.toThrow();
+    await expect(captureClipboardText("a".repeat(1024 * 1024 + 1), directory)).rejects.toThrow();
+    await fs.utimes(text.path, 1, 1);
+    await fs.utimes(link.path, 1, 1);
+    expect(await cleanupClipboardImageCache(directory, [link.path])).toBe(1);
+    expect(await fs.readFile(link.path, "utf8")).toContain("https://");
 });

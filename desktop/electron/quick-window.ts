@@ -1,11 +1,16 @@
 import {
-    BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, Tray,
+    BrowserWindow, screen, globalShortcut, ipcMain, Menu, nativeImage, Tray,
     type Rectangle,
 } from "electron";
 import path from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { decodeLayout, fitWindow, quickHeight, type Remembered } from "./window-layout.js";
+import type { QuickLayout, TaskProgress } from "./ipc.js";
 import { fileURLToPath } from "node:url";
 import { normalizeShortcut } from "./shortcut.js";
 
+let layout: Remembered = { quick: {} };
+let quickSize = quickHeight(0, 0, false);
 let shortcut = "";
 let previous: { bounds: Rectangle; maximized: boolean } | undefined;
 let tray: Tray | undefined;
@@ -49,7 +54,43 @@ function toggleQuickWindow() {
 }
 
 // 复用主窗口，避免打开第二个渲染进程重复轮询收件箱或维护两套队列。
-export function attachQuickWindow(window: BrowserWindow, canQuit: () => boolean) {
+export function attachQuickWindow(window: BrowserWindow, canQuit: () => boolean, layoutPath?: string) {
+    if (layoutPath) {
+        try {
+            layout = decodeLayout(readFileSync(layoutPath, "utf8"));
+            if (layout.full) {
+                const { width, height } = layout.full;
+                window.setBounds(fitWindow(screen.getDisplayMatching(layout.full).workArea, layout.full,
+                    Math.max(820, width), Math.max(620, height)));
+            }
+        } catch { /* First launch uses the default bounds. */ }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function save() {
+        if (!layoutPath) return;
+        try {
+            writeFileSync(layoutPath, JSON.stringify(layout), { mode: 0o600 });
+        } catch { /* Position preferences are optional. */ }
+    }
+    function remember() {
+        if (window.isDestroyed() || window.isMinimized() || window.isMaximized() || window.isFullScreen()) return;
+        const bounds = window.getNormalBounds();
+        if (previous) layout.quick[screen.getDisplayMatching(bounds).id] = bounds;
+        else layout.full = bounds;
+        clearTimeout(timer);
+        timer = setTimeout(save, 350);
+    }
+    function refit() {
+        if (window.isDestroyed() || window.isMaximized() || window.isFullScreen()) return;
+        const bounds = window.getNormalBounds();
+        const display = screen.getDisplayMatching(bounds);
+        window.setBounds(fitWindow(display.workArea, bounds, bounds.width, bounds.height));
+    }
+    window.on("moved", remember);
+    window.on("resized", remember);
+    screen.on("display-removed", refit);
+    screen.on("display-metrics-changed", refit);
     window.on("close", (event) => {
         if (canQuit()) return;
         event.preventDefault();
@@ -57,6 +98,10 @@ export function attachQuickWindow(window: BrowserWindow, canQuit: () => boolean)
         tuckAway(window);
     });
     window.once("closed", () => {
+        clearTimeout(timer);
+        save();
+        screen.off("display-removed", refit);
+        screen.off("display-metrics-changed", refit);
         if (shortcut) globalShortcut.unregister(shortcut);
         shortcut = "";
         shortcutReturn = "tray";
@@ -98,15 +143,41 @@ ipcMain.handle("window:compact", (event, compact: unknown): boolean => {
         if (window.isFullScreen()) return false;
         previous = { bounds: window.getNormalBounds(), maximized: window.isMaximized() };
         if (previous.maximized) window.unmaximize();
-        window.setMinimumSize(480, 420);
-        window.setSize(500, 440);
-        window.center();
-    } else if (!compact && previous) {
+        layout.full = previous.bounds;
+        window.setMinimumSize(480, 296);
+    }
+    if (compact) {
+        const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+        const saved = layout.quick[display.id];
+        window.setBounds(fitWindow(display.workArea, saved, Math.max(480, saved?.width ?? 500), quickSize));
+    } else if (previous) {
         if (window.isMaximized()) window.unmaximize();
-        window.setMinimumSize(820, 620);
-        window.setBounds(previous.bounds);
-        if (previous.maximized) window.maximize();
+        const bounds = previous.bounds;
+        const maximize = previous.maximized;
         previous = undefined;
+        window.setMinimumSize(820, 620);
+        window.setBounds(fitWindow(screen.getDisplayMatching(bounds).workArea, bounds, bounds.width, bounds.height));
+        if (maximize) window.maximize();
     }
     return !!previous;
+});
+
+ipcMain.on("window:quick-layout", (event, data: QuickLayout) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window || !previous || !data || typeof data.modal !== "boolean" ||
+        ![data.rows, data.extra].every(value => Number.isSafeInteger(value) && value >= 0)) return;
+    quickSize = quickHeight(data.rows, data.extra, data.modal);
+    if (window.isMaximized() || window.isMinimized() || window.isFullScreen()) return;
+    const bounds = window.getNormalBounds();
+    const area = screen.getDisplayMatching(bounds).workArea;
+    const next = fitWindow(area, bounds, bounds.width, quickSize);
+    if (bounds.height !== next.height || bounds.y !== next.y) window.setBounds(next);
+});
+
+ipcMain.on("window:progress", (event, data: TaskProgress) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window || !data || !Number.isFinite(data.value) || data.value < 0 || data.value > 1 ||
+        !["none", "normal", "paused", "indeterminate", "error"].includes(data.mode)) return;
+    const value = data.mode === "none" ? -1 : data.mode === "indeterminate" ? 2 : data.value;
+    window.setProgressBar(value, { mode: data.mode });
 });

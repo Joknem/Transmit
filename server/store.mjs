@@ -26,6 +26,11 @@ export function openStore(root) {
             sender TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
             phase TEXT NOT NULL, sha TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS outbox (
+            id TEXT PRIMARY KEY, desktop TEXT NOT NULL, phone TEXT NOT NULL, name TEXT NOT NULL,
+            size INTEGER NOT NULL, phase TEXT NOT NULL, sha TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS phone_inbox ON outbox(phone, phase);
         CREATE INDEX IF NOT EXISTS recipient ON files(desktop, phase);
     `);
     return db;

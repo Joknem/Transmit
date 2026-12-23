@@ -77,6 +77,37 @@ export function canResumeTransfer(transfer: TransferItemData) {
     );
 }
 
+export function queueTotals(items: TransferItemData[]) {
+    let bytes = 0;
+    let done = 0;
+    let speed = 0;
+    let remaining = 0;
+    let pending = 0;
+    let problems = 0;
+    let resumable = 0;
+    const pauseIds: string[] = [];
+    for (const item of items) {
+        if (item.status === "canceled") continue;
+        bytes += item.totalBytes;
+        const sent = item.status === "complete" ? item.totalBytes
+            : Math.max(0, Math.min(item.totalBytes, item.transferredBytes));
+        done += sent;
+        if (item.status !== "complete") pending++;
+        if (item.status === "running") speed += Math.max(0, item.speedBytesPerSecond);
+        if (item.status === "interrupted" || item.status === "failed") problems++;
+        if (canResumeTransfer(item)) resumable++;
+        if (item.status === "waiting" || item.status === "running") {
+            remaining += item.totalBytes - sent;
+            if (!item.isRecovering && !item.isDiscarding) pauseIds.push(item.id);
+        }
+    }
+    const percent = bytes ? Math.floor(100 * (done / bytes)) : pending ? 0 : 100;
+    const seconds = speed > 0 && remaining > 0 && !problems && !resumable ? Math.ceil(remaining / speed) : 0;
+    const eta = !seconds ? "" : seconds < 60 ? seconds + " 秒"
+        : seconds < 3600 ? Math.ceil(seconds / 60) + " 分钟" : (seconds / 3600).toFixed(1) + " 小时";
+    return { speed, percent, eta, pauseIds, problems, pending };
+}
+
 export function getResumableTransferIds(transfers: TransferItemData[]) {
     return transfers.filter(canResumeTransfer).map((transfer) => transfer.id);
 }

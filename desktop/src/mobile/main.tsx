@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { Check, CircleCheck, FileText, FolderOpen, Images, Laptop, Send, X } from "lucide-react";
 import mascot from "../assets/yorozuya/sadaharu.png";
 import "./phone.css";
+import { InboxPanel } from "./Inbox";
+import { InstallApp } from "./InstallApp";
 import { devices, remember, forget, uploadCloud, type CloudDevice, type Link } from "./cloud";
 
 const cloud = location.protocol === "https:";
@@ -48,10 +50,12 @@ function upload(file: File, progress: (bytes: number) => void) {
 
 function Mobile() {
     const [phase, setPhase] = useState<"linking" | "pending" | "connected" | "ended">("linking");
+    const [receiving, setReceiving] = useState(false);
     const [computers, setComputers] = useState<CloudDevice[]>([]);
     const [selected, setSelected] = useState("");
     const [disconnected, setDisconnected] = useState(false);
     const [temporary, setTemporary] = useState(false);
+    const count = computers.reduce((n, item) => n + (item.inbox?.length ?? 0), 0);
     const target = computers.find(item => item.desktop === selected);
     const [code, setCode] = useState("");
     const [files, setFiles] = useState<Selection[]>([]);
@@ -109,7 +113,7 @@ function Mobile() {
                 if (cloud && !binding) {
                     await updateDevices();
                     failures = 0;
-                    timer = window.setTimeout(poll, 6000);
+                    timer = window.setTimeout(poll, 4000);
                     return;
                 }
                 const response = await fetch("/status", { headers: { Authorization: "Bearer " + access } });
@@ -166,25 +170,37 @@ function Mobile() {
     }
 
     return <main>
-        <header><b>万事屋</b><i>万</i><span>手机快传</span></header>
+        <header>
+            <b>万事屋</b><i>万</i><span>手机快传</span>
+            {cloud && !location.hash && <InstallApp />}
+        </header>
         <section className="intro">
             <div className="connection"><Laptop size={17} />
                 {cloud ? "云端快传" : phase === "connected" ? "电脑已连接" : phase === "ended" ? "连接已结束" : "连接电脑"}
             </div>
             <h1>{phase === "pending" ? "请在电脑上允许连接" :
                 phase === "linking" ? "正在连接…" : phase === "ended" ? "请扫码绑定电脑" :
-                complete ? "已发送 " + files.length + " 个文件" : "发到电脑"}</h1>
+                receiving && cloud ? "从电脑接收" : complete ? "已发送 " + files.length + " 个文件" : "发到电脑"}</h1>
             {phase === "pending" ? <><p>请核对两端的确认码</p><strong className="code">{code}</strong></> :
                 <p>{phase === "ended" ? "在电脑的手机快传面板获取二维码" :
-                    busy ? "发送时请保持此页面打开" : cloud ? "电脑离线时可暂存 24 小时" :
+                    receiving && cloud ? "图片可预览，多选可打包下载" : busy ? "发送时请保持此页面打开" : cloud ? "电脑离线时可暂存 24 小时" :
                     complete ? "可继续选择新的照片或文件" : "同一局域网内直传"}</p>}
             <img alt="" src={mascot} />
         </section>
         {disconnected && <p role="alert">暂时无法连接云端，正在重试…</p>}
         {phase === "connected" && <>
+            {cloud && <nav aria-label="传输方向">
+                <button aria-pressed={!receiving} onClick={() => setReceiving(false)}>发送</button>
+                <button aria-pressed={receiving} disabled={busy} onClick={() => {
+                    if (!receiving && !target?.inbox?.length && count && !pending.length) {
+                        setSelected(computers.find(c => c.inbox?.length)!.desktop);
+                    }
+                    setReceiving(true);
+                }}>接收{count > 0 && <b>{count}</b>}</button>
+            </nav>}
             {cloud && <section className="targets">
                 <div className="summary">
-                    <strong>接收电脑</strong>
+                    <strong>{receiving ? "发送电脑" : "接收电脑"}</strong>
                     {target && <button disabled={busy} onClick={() => {
                         if (!confirm("从此浏览器移除 " + target.name + "？再次发送需要扫码。")) return;
                         forget(target.desktop);
@@ -202,12 +218,13 @@ function Mobile() {
                         setError("");
                     }}>
                     <Laptop size={19} /><strong>{item.name}</strong>
-                    <small>{item.online ? "在线" : "离线 · 暂存"}</small>
+                    <small>{receiving ? (item.inbox?.length ?? 0) + " 个待领取" : item.online ? "在线" : "离线 · 暂存"}</small>
                     {item === target && <Check size={16} />}
                 </button>)}
                 {temporary && <p>当前浏览器无法保存绑定，关闭后需重新扫码。</p>}
-                {!target && <p>请选择接收电脑</p>}
+                {!target && <p>请选择{receiving ? "发送" : "接收"}电脑</p>}
             </section>}
+            {cloud && receiving ? (target && <InboxPanel key={target.desktop} device={target} size={size} />) : <>
             <div className="pick">
                 <input hidden type="file" accept="image/*,video/*" multiple ref={photos} onChange={(e) => add(e.target)} />
                 <input hidden type="file" multiple ref={documents} onChange={(e) => add(e.target)} />
@@ -245,6 +262,7 @@ function Mobile() {
                 </button>}
                 <small>{cloud ? "HTTPS · 服务器可读取暂存文件 · 领取后删除" : "仅在可信网络使用 · HTTP 未加密"} · 单文件上限 2 GB</small>
             </footer>
+            </>}
         </>}
     </main>;
 }

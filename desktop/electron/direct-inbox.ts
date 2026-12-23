@@ -76,15 +76,16 @@ export async function prepareDirectInbox(inbox: string) {
 
 async function readReceipt(
     file: string, base: string, id: string, sender: Sender,
-): Promise<TransferHistoryItem[]> {
+): Promise<{ entries: TransferHistoryItem[]; pending: boolean } | undefined> {
     const attrs = await fs.lstat(file);
-    if (!attrs.isFile() || attrs.size > maxBytes) return [];
+    if (!attrs.isFile() || attrs.size > maxBytes) return;
     const data = JSON.parse(await fs.readFile(file, "utf8"));
     if (data?.version !== 1 || !Array.isArray(data.items) ||
         data.items.length > 16_384 || typeof data.finishedAt !== "string" ||
-        !Number.isFinite(Date.parse(data.finishedAt))) return [];
+        !Number.isFinite(Date.parse(data.finishedAt))) return;
     const finishedAt = new Date(Math.min(Date.now(), Date.parse(data.finishedAt))).toISOString();
     const entries: TransferHistoryItem[] = [];
+    let pending = false;
     for (const item of data.items) {
         if (!validName(item?.name) || !Number.isSafeInteger(item.size) || item.size < 0) continue;
         const folder = item.folderCount !== undefined;
@@ -96,7 +97,13 @@ async function readReceipt(
             throw error;
         });
         // 回执来自外部，仅允许收件目录的普通文件或真实目录，不跟随链接。
-        if (!stat || (folder ? !stat.isDirectory() : !stat.isFile() || stat.size !== item.size)) continue;
+        if (!stat || (!folder && stat.isFile() && stat.size !== item.size)) {
+            // Delay consumption for a briefly unavailable sibling. The already committed
+            // items have stable task IDs, so rereading this receipt is idempotent.
+            if (Date.now() - attrs.mtimeMs < 300_000) pending = true;
+            continue;
+        }
+        if (folder ? !stat.isDirectory() : !stat.isFile()) continue;
         const taskId = "direct-" + id + "-" + createHash("sha256").update(sender.id).update("\0").update(item.name).digest("hex");
         entries.push({
             id: taskId, taskId, direction: "receive", status: "complete",
@@ -107,7 +114,7 @@ async function readReceipt(
             startedAt: finishedAt, finishedAt,
         });
     }
-    return entries;
+    return { entries, pending };
 }
 
 export async function collectDirectReceipts(
@@ -120,15 +127,16 @@ export async function collectDirectReceipts(
         const match = receiptName.exec(file.name);
         if (!file.isFile() || !match) continue;
         const location = path.join(directory, file.name);
-        let entries: TransferHistoryItem[];
+        let receipt: Awaited<ReturnType<typeof readReceipt>>;
         try {
-            entries = await readReceipt(location, base, match[1], sender);
+            receipt = await readReceipt(location, base, match[1], sender);
         } catch (error) {
             if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") continue;
             throw error;
         }
-        if (!entries.length) continue;
-        received += await commit(entries);
+        if (!receipt?.entries.length) continue;
+        received += await commit(receipt.entries);
+        if (receipt.pending) continue;
         // 先落盘再消费；崩溃重放时按稳定任务 ID 去重。
         await fs.unlink(location).catch(() => undefined);
     }

@@ -24,6 +24,7 @@ type ConfirmDialogProps = ConfirmDialogModel & {
 };
 
 export type AppNoticeModel = {
+    undo?: () => void;
     id: number;
     message: string;
     tone?: "info" | "error";
@@ -117,7 +118,6 @@ export function ConfirmDialog({
                     <DialogIcon size={23} />
                 </span>
                 <div className="app-dialog-copy">
-                    <span className="app-dialog-kicker">操作确认</span>
                     <h2 id="app-dialog-title">{title}</h2>
                     <p id="app-dialog-description">{description}</p>
                     {detail && <small id="app-dialog-detail">{detail}</small>}
@@ -255,7 +255,6 @@ export function PassphraseDialog({
                     <KeyRound size={22} />
                 </span>
                 <div className="app-dialog-copy">
-                    <span className="app-dialog-kicker">会话解锁</span>
                     <h2 id="passphrase-dialog-title">输入私钥口令</h2>
                     <p id="passphrase-dialog-description">
                         {identityLabel} 已加密。口令仅在本次运行的内存中使用，不会保存，也不会发送给远端设备。
@@ -320,6 +319,7 @@ export function PassphraseDialog({
 }
 
 export function AppNotice({
+    undo,
     message,
     tone = "info",
     onClose,
@@ -328,11 +328,12 @@ export function AppNotice({
 
     return (
         <div
-            className={`app-notice ${tone}`}
+            className={`app-notice ${tone}${undo ? " with-undo" : ""}`}
             role={tone === "error" ? "alert" : "status"}
         >
             <NoticeIcon size={17} />
             <span>{message}</span>
+            {undo && <button type="button" className="undo-button" title="撤销 · Ctrl / ⌘ + Z" onClick={undo}>撤销</button>}
             <button type="button" onClick={onClose} aria-label="关闭提示">
                 <X size={15} />
             </button>

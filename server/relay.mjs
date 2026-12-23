@@ -1,3 +1,4 @@
+import { registerPhoneInbox, cleanupOutbox, outPath } from "./phone-inbox.mjs";
 import Fastify from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import { WebSocketServer } from "ws";
@@ -39,6 +40,7 @@ export async function createRelay({ root, site, origin, quota = 10 * 1024 ** 3 }
     };
     function cleanup() {
         const now = Date.now();
+        cleanupOutbox({ now, root, rows, run, active });
         run("DELETE FROM invites WHERE expires <= ?", now);
         run("DELETE FROM phones WHERE expires <= ?", now);
         for (const f of rows("SELECT id,expires FROM files WHERE expires<=? OR phase='received'", now)) {
@@ -63,12 +65,27 @@ export async function createRelay({ root, site, origin, quota = 10 * 1024 ** 3 }
         reply.headers({
             "cache-control": "no-store", "x-content-type-options": "nosniff",
             "referrer-policy": "same-origin",
-            "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         });
         if (req.headers.origin && req.headers.origin !== origin) fail(403);
     });
     app.addContentTypeParser("application/octet-stream", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
-    app.get("/", async (_req, reply) => reply.type("text/html; charset=utf-8").send(await fs.readFile(path.join(site, "index.html"))));
+    app.get("/", async (_req, reply) => {
+        const html = await fs.readFile(path.join(site, "index.html"), "utf8");
+        // 手机网页也由局域网临时端口提供，只有固定的 HTTPS 站点可安装。
+        return reply.type("text/html; charset=utf-8")
+            .send(html.replace("</head>", '<link rel="manifest" href="/manifest.webmanifest">\n</head>'));
+    });
+    for (const [name, mime] of [
+        ["manifest.webmanifest", "application/manifest+json"],
+        ["sw.js", "text/javascript; charset=utf-8"],
+    ]) {
+        app.get("/" + name, async (_req, reply) => {
+            const file = path.join(site, name);
+            if (!existsSync(file)) fail(404);
+            return reply.type(mime).send(createReadStream(file));
+        });
+    }
     app.get("/assets/:name", async (req, reply) => {
         const { name } = req.params;
         if (!/^[\w-]+\.(css|js|png)$/.test(name)) fail(404);
@@ -127,6 +144,7 @@ export async function createRelay({ root, site, origin, quota = 10 * 1024 ** 3 }
             run("UPDATE phones SET code=NULL,expires=NULL WHERE id=?", p.id);
         } else if (req.body?.action === "remove") {
             run("DELETE FROM phones WHERE id=?", p.id);
+            run("UPDATE outbox SET expires=0 WHERE phone=? AND phase!='received'", p.id);
             run("UPDATE files SET expires=0 WHERE phone=? AND phase='uploading'", p.id);
             cleanup();
         } else fail(400);
@@ -137,7 +155,9 @@ export async function createRelay({ root, site, origin, quota = 10 * 1024 ** 3 }
         const d = get("SELECT name FROM desktops WHERE id=?", p.desktop);
         return {
             phase: p.code ? "pending" : "connected", code: p.code, name: d.name,
+            phoneLabel: p.name + " · " + p.id.slice(0, 4).toUpperCase(),
             desktop: p.desktop, online: online.has(p.desktop),
+            inbox: p.code ? [] : rows("SELECT id,name,size,created,expires,sha FROM outbox WHERE phone=? AND phase='ready' AND expires>? ORDER BY created DESC LIMIT 100", p.id, Date.now()),
             recent: p.code ? [] : rows("SELECT name,phase FROM files WHERE phone=? AND phase!='uploading' AND expires>? ORDER BY created DESC LIMIT 5", p.id, Date.now()),
         };
     });
@@ -145,68 +165,86 @@ export async function createRelay({ root, site, origin, quota = 10 * 1024 ** 3 }
         const d = desktop(req);
         return {
             name: d.name,
+            delivered: rows("SELECT id FROM outbox WHERE desktop=? AND phase='received' ORDER BY expires DESC LIMIT 500", d.id).map(row => row.id),
             phones: rows("SELECT id,name,code,expires FROM phones WHERE desktop=? AND (expires IS NULL OR expires>?)", d.id, Date.now()),
             files: rows("SELECT id,name,size,sha,sender,phone,created FROM files WHERE desktop=? AND phase='ready' AND expires>? ORDER BY created LIMIT 50", d.id, Date.now()),
         };
     });
 
-    app.post("/api/begin", async req => {
-        const p = phone(req);
-        const { id, name, size } = req.body ?? {};
-        if (typeof id !== "string" || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ||
-            typeof name !== "string" || !name || name.trim() !== name || Buffer.byteLength(name) > 230 ||
-            /[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]|^\.|\.$|^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(name))
-            fail(400, "文件名无效或过长");
-        if (!Number.isSafeInteger(size) || size < 0 || size > 2 * 1024 ** 3) fail(413, "单文件上限 2 GB");
-        const prior = get("SELECT * FROM files WHERE id=?", id);
-        if (prior) {
-            if (prior.phone !== p.id || prior.name !== name || prior.size !== size || prior.expires <= Date.now()) fail(409);
-            if (active.has(id)) fail(409, "文件正在处理中");
-            return { offset: prior.phase === "uploading" ? statSync(filePath(id)).size : size, phase: prior.phase };
+    registerPhoneInbox({ app, phone, desktop, get, run, root, cleanup, ping, active });
+    // 路由决定传输方向，两侧共用分片逻辑与配额，凭据不能互换。
+    for (const outgoing of [false, true]) {
+        const table = outgoing ? "outbox" : "files";
+        const prefix = outgoing ? "/api/send" : "/api";
+        const blob = outgoing ? id => outPath(root, id) : filePath;
+        const owner = outgoing ? "desktop" : "phone";
+        const account = outgoing ? desktop : phone;
+        app.post(prefix + "/begin", async req => {
+            const actor = account(req);
+            if (outgoing && typeof req.body?.phone !== "string") fail(400);
+            const p = outgoing
+                ? get("SELECT * FROM phones WHERE id=? AND desktop=? AND code IS NULL", req.body?.phone ?? "", actor.id)
+                : actor;
+            if (!p) fail(403, "手机已解绑");
+            const { id, name, size } = req.body ?? {};
+            if (typeof id !== "string" || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ||
+                typeof name !== "string" || !name || name.trim() !== name || Buffer.byteLength(name) > 230 ||
+                /[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]|^\.|\.$|^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(name))
+                fail(400, "文件名无效或过长");
+            if (!Number.isSafeInteger(size) || size < 0 || size > 2 * 1024 ** 3) fail(413, "单文件上限 2 GB");
+            const prior = get("SELECT * FROM " + table + " WHERE id=?", id);
+            if (prior) {
+                if (prior.desktop !== p.desktop || prior.phone !== p.id || prior.name !== name || prior.size !== size || prior.expires <= Date.now()) fail(409);
+                if (active.has(id)) fail(409, "文件正在处理中");
+                return { offset: prior.phase === "uploading" ? statSync(blob(id)).size : size, phase: prior.phase };
+            }
+            const usage = get("SELECT coalesce(sum(size),0) used,count(*) n FROM (SELECT size FROM files WHERE phase!='received' UNION ALL SELECT size FROM outbox WHERE phase!='received')");
+            if (usage.used + size > quota || usage.n >= 5000) fail(409, "暂存空间不足，请先领取待收文件");
+            if (outgoing) run("INSERT INTO outbox VALUES(?,?,?,?,?,'uploading',NULL,?,?)", id, p.desktop, p.id, name, size, Date.now(), Date.now() + day);
+            else run("INSERT INTO files VALUES(?,?,?,?,?,?,'uploading',NULL,?,?)", id, p.desktop, p.id, p.name, name, size, Date.now(), Date.now() + day);
+            active.add(id);
+            try {
+                await fs.writeFile(blob(id), "", { flag: "wx", mode: 0o600 });
+            } catch (error) {
+                run("DELETE FROM " + table + " WHERE id=?", id);
+                throw error;
+            } finally { active.delete(id); }
+            return { offset: 0, phase: "uploading" };
+        });
+        function pending(req) {
+            const actor = account(req);
+            const f = get("SELECT * FROM " + table + " WHERE " + owner + "=? AND id=? AND expires>?", actor.id, req.params.id, Date.now());
+            if (!f || f.phase !== "uploading" || active.has(f.id)) fail(409, "请稍后重试");
+            return f;
         }
-        const usage = get("SELECT coalesce(sum(size),0) used,count(*) n FROM files WHERE phase!='received'");
-        if (usage.used + size > quota || usage.n >= 5000) fail(409, "暂存空间不足，请先在电脑领取");
-        run("INSERT INTO files VALUES(?,?,?,?,?,?,'uploading',NULL,?,?)", id, p.desktop, p.id, p.name, name, size, Date.now(), Date.now() + day);
-        active.add(id);
-        try {
-            await fs.writeFile(filePath(id), "", { flag: "wx", mode: 0o600 });
-        } catch (error) {
-            run("DELETE FROM files WHERE id=?", id);
-            throw error;
-        } finally { active.delete(id); }
-        return { offset: 0, phase: "uploading" };
-    });
-    function pending(req) {
-        const p = phone(req);
-        const f = get("SELECT * FROM files WHERE phone=? AND id=? AND expires>?", p.id, req.params.id, Date.now());
-        if (!f || f.phase !== "uploading" || active.has(f.id)) fail(409, "请稍后重试");
-        return f;
+        app.put(prefix + "/part/:id/:offset", async req => {
+            const f = pending(req);
+            const at = Number(req.params.offset);
+            const dest = blob(f.id);
+            if (!Buffer.isBuffer(req.body) || !req.body.length || at !== statSync(dest).size || at + req.body.length > f.size)
+                fail(409, "进度不一致，请重试");
+            active.add(f.id);
+            try {
+                await fs.appendFile(dest, req.body);
+                return { offset: at + req.body.length };
+            } finally { active.delete(f.id); }
+        });
+        app.post(prefix + "/finish/:id", async req => {
+            const f = pending(req);
+            if (statSync(blob(f.id)).size !== f.size) fail(409, "文件未传完");
+            active.add(f.id);
+            try {
+                const hash = createHash("sha256");
+                for await (const part of createReadStream(blob(f.id))) hash.update(part);
+                const sha = hash.digest("hex");
+                if (outgoing && sha !== req.body?.sha) fail(409, "文件校验失败");
+                if (!run("UPDATE " + table + " SET phase='ready', sha=?, expires=? WHERE id=? AND expires>?",
+                    sha, Date.now() + day, f.id, Date.now()).changes) fail(409);
+                ping(f.desktop);
+                return { ok: true };
+            } finally { active.delete(f.id); }
+        });
     }
-    app.put("/api/part/:id/:offset", async req => {
-        const f = pending(req);
-        const at = Number(req.params.offset);
-        const dest = filePath(f.id);
-        if (!Buffer.isBuffer(req.body) || !req.body.length || at !== statSync(dest).size || at + req.body.length > f.size)
-            fail(409, "进度不一致，请重试");
-        active.add(f.id);
-        try {
-            await fs.appendFile(dest, req.body);
-            return { offset: at + req.body.length };
-        } finally { active.delete(f.id); }
-    });
-    app.post("/api/finish/:id", async req => {
-        const f = pending(req);
-        if (statSync(filePath(f.id)).size !== f.size) fail(409, "文件未传完");
-        active.add(f.id);
-        try {
-            const hash = createHash("sha256");
-            for await (const part of createReadStream(filePath(f.id))) hash.update(part);
-            if (!run("UPDATE files SET phase='ready', sha=?, expires=? WHERE id=? AND expires>?",
-                hash.digest("hex"), Date.now() + day, f.id, Date.now()).changes) fail(409);
-            ping(f.desktop);
-            return { ok: true };
-        } finally { active.delete(f.id); }
-    });
     app.get("/api/file/:id", async (req, reply) => {
         const d = desktop(req);
         const f = get("SELECT * FROM files WHERE id=? AND desktop=? AND phase='ready' AND expires>?", req.params.id, d.id, Date.now());

@@ -1,10 +1,11 @@
+import { contextMenu, copyAction } from "./DeskOverlays";
+import { FileLabel, FileGlyph } from "./FileLabel";
 import {
     AlertTriangle,
+    ArrowUpToLine,
     Check,
     ChevronDown,
     ChevronRight,
-    FileText,
-    Folder,
     FolderOpen,
     LoaderCircle,
     Pause,
@@ -21,6 +22,7 @@ import type { TransferStatus } from "./TransferItem";
 
 type TransferGroupItemProps = {
     group: TransferFolderEntry;
+    onPrioritize?: (ids: string[]) => void;
     onPause: (target: string | string[]) => void;
     onResume: (target: string | string[]) => void;
     onCancel: (target: string | string[]) => void;
@@ -49,6 +51,7 @@ function isTerminalStatus(status: TransferStatus) {
 
 export function TransferGroupItem({
     group,
+    onPrioritize,
     onPause,
     onResume,
     onCancel,
@@ -120,6 +123,12 @@ export function TransferGroupItem({
 
     return (
         <article
+            onContextMenu={event => contextMenu(event, [
+                { label: isExpanded ? "收起文件夹" : "展开文件夹", run: () => setIsExpanded(!isExpanded) },
+                !isBusy && groupActions.primaryAction === "pause" && { label: "暂停文件夹", run: () => onPause(groupActions.pauseIds) },
+                !isBusy && groupActions.primaryAction === "resume" && { label: "继续传输", run: () => onResume(groupActions.resumeIds) },
+                copyAction("复制文件夹名称", group.folderName),
+            ])}
             className={`transfer-group-item ${group.status}${
                 isRecovering ? " is-recovering" : ""
             }${
@@ -142,13 +151,13 @@ export function TransferGroupItem({
                 </button>
 
                 <span className="transfer-group-icon">
-                    <Folder size={23} strokeWidth={2} />
+                    <FileGlyph name={group.folderName} folder size={22} />
                 </span>
 
                 <div className="transfer-group-content">
                     <div className="transfer-group-meta">
                         <strong title={group.folderName}>
-                            {group.folderName}
+                            <FileLabel name={group.folderName} />
                         </strong>
                         <span>
                             {group.fileCount} 个文件 ·{" "}
@@ -183,6 +192,12 @@ export function TransferGroupItem({
                         {detailParts.join(" · ")}
                     </span>
                     <div className="row-actions">
+                        {onPrioritize && !isBusy && group.status === "waiting" && (
+                            <button className="round-button" type="button" title="优先传输" aria-label="优先传输"
+                                onClick={() => onPrioritize(group.children.filter(item => item.status === "waiting").map(item => item.id))}>
+                                <ArrowUpToLine size={16} />
+                            </button>
+                        )}
                         {isBusy ? (
                             <span
                                 className={`recovery-indicator${
@@ -323,11 +338,12 @@ export function TransferGroupItem({
                             className={`transfer-group-child ${child.status}`}
                             role="listitem"
                             key={child.id}
+                            onContextMenu={event => contextMenu(event, [copyAction("复制文件名", child.fileName)])}
                         >
-                            <FileText size={15} />
+                            <FileGlyph name={child.fileName} size={15} />
                             <div className="transfer-group-child-meta">
                                 <strong title={child.fileName}>
-                                    {child.fileName}
+                                    <FileLabel name={child.fileName} />
                                 </strong>
                                 <span
                                     className={

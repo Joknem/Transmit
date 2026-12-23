@@ -1,5 +1,8 @@
 export type Link = { desktop: string; name: string; token: string };
+export type Incoming = { id: string; name: string; size: number; sha: string; expires: number };
 export type CloudDevice = Link & {
+    phoneLabel?: string;
+    inbox?: Incoming[];
     phase: "pending" | "connected";
     online: boolean;
     recent: { name: string; phase: "received" | "ready" }[];

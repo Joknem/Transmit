@@ -1,0 +1,127 @@
+:root[data-theme="dark"] {
+    color-scheme: dark;
+    --transmit-ink: var(--ink);
+    --transmit-muted: var(--ink-muted);
+    --transmit-line: var(--paper-line);
+    --transmit-silver: var(--outline);
+    --transmit-surface: var(--surface);
+    --transmit-action: var(--paper-action);
+    --transmit-action-soft: var(--paper-action-soft);
+    --transmit-vermilion: var(--vermilion);
+    --transmit-danger: var(--paper-danger);
+    --paper-canvas: #191a1d;
+    --paper-base: #1c1d20;
+    --paper-raised: #242529;
+    --paper-sunken: #1f2023;
+    --surface: #292b30;
+    --outline: #43454b;
+    --blue-line: #567694;
+    --ink: #f1f0ec;
+    --ink-muted: #c5c5c6;
+    --ink-faint: #a4a6ae;
+    --paper-line: #393b40;
+    --paper-line-strong: #71747b;
+    --paper-action: #98c4ee;
+    --paper-action-hover: #b7daf9;
+    --paper-action-soft: #273e56;
+    --paper-success: #7dd4ae;
+    --paper-warning: #e5b573;
+    --paper-danger: #ff9389;
+    --vermilion: #f88575;
+    --glyph-doc: #96bef2;
+    --glyph-folder: #edb974;
+    --glyph-art: #7ed2bf;
+    --glyph-code: #c5a4ee;
+    --glyph-pdf: #ff978a;
+    --focus-halo: 0 0 0 3px #8ac0f334;
+    --popup-shadow: 0 12px 30px #0005, 0 2px 6px #0002;
+    --lift: 0 1px 2px #0002;
+    --danger-soft: #452d30;
+    --on-action: #122337;
+}
+
+[data-theme="dark"] .yorozuya-paper {
+    &::before, & .window::before { opacity: .06; }
+    & :is(button, input, select, summary):focus-visible { outline-color: var(--paper-action); }
+    & ::selection { color: var(--ink); background: #395474; }
+    & input::placeholder { color: var(--ink-faint); }
+    & :is(.top-nav, .verification, .history-filters, .phone-tabs, .inbox-path, .peer-config, .record-shortcut,
+        .phone-dialog footer, .picked-files-header, .receive-devices, .transfer-group-children, .ssh-candidate-empty,
+        .ssh-auth-card, .ssh-passphrase-unlock, .queue-track, .progress-track, .mini-progress-track, .file-mark,
+        .target-config-panel input:disabled, .app-dialog input:disabled, select:disabled) {
+        background: var(--paper-sunken);
+    }
+    & :is(.receive-browser, .remote-files, .queue-section, .transfer-item, .transfer-group-item,
+        .history-empty, .receive-empty, .app-notice, .picked-file-row, .phone-dialog button,
+        .ssh-identity-row, .passphrase-input, .ssh-candidate-item, .history-actions button,
+        .ssh-import-button, .icon-button, .refresh-button, .add-target-button) {
+        background: var(--paper-raised);
+    }
+    & :is(.window-control:not(.window-control-close), .toolbar .refresh-button, .settings-group button:not(.preference),
+        .phone-dialog button, .settings-footer button) { color: var(--ink-muted); }
+    & .window .top-nav button[aria-current],
+    & :is(.verification, .history-filters, .phone-tabs) button[aria-pressed="true"] {
+        background: #383c43;
+        color: var(--ink);
+    }
+    & .home .file-picker-area.is-empty {
+        background: linear-gradient(118deg, var(--surface) 45%, #282f38);
+    }
+    & .home .file-picker-area[data-over="true"]::after { background: #273e56ee; }
+    & :is(.settings-group > * + *, .manage-list button + button, .target-line, .transfer-group-child) {
+        border-color: var(--paper-line);
+    }
+    & :is(.recipient[aria-pressed="true"], .recipient.dropping, .filter-device[aria-pressed="true"],
+        .edit-device, .setting-icon, .picked-file-row-icon, .cloud-phone, .ssh-auth-icon, .ssh-auth-status) {
+        color: var(--paper-action);
+        background: var(--paper-action-soft);
+    }
+    & :is(.recent .line-heading button, .address-options [role="option"], .record-line, .picked-file-row,
+        .remote-file-table .remote-file-row:not(.selected), .recipient, .top-nav button, .toolbar button,
+        .manage-list button, .peer-inbox summary.preference, .phone-dialog header button, .icon-button,
+        .history-actions button, .settings-group button:not(.preference), .target-config-actions .secondary-button,
+        .verification button, .phone-tabs button, .history-filters button):hover {
+        color: var(--paper-action);
+        background: var(--paper-action-soft);
+    }
+    & .window :is(.split-pick .location-trigger, .home button.primary, .queue-resume-button, .phone-dialog button.allow,
+        .start-download-button, .primary-button, .app-dialog-confirm, .month-grid button[aria-pressed="true"],
+        .recipient[aria-pressed="true"] kbd, .project-editor footer button[type="submit"]) {
+        background: var(--paper-action);
+        color: var(--on-action);
+        border-color: transparent;
+    }
+    & .window :is(.split-pick .location-trigger, .home button.primary, .phone-dialog button.allow, .start-download-button,
+        .target-config-actions .primary-button, .app-dialog-confirm):enabled:hover {
+        color: var(--on-action);
+        background: var(--paper-action-hover);
+    }
+    & .window .app-dialog.danger .app-dialog-confirm { background: var(--paper-danger); color: #331312; }
+    & :is(.window-control-close:hover, .history-clear-button:enabled:hover, .submit-bar button.is-danger:hover,
+        .picked-file-row-remove:hover, .settings-footer button:hover, .phone-dialog button.danger:enabled:hover,
+        .target-config-actions .delete-button:hover, .queue-section .round-button.danger:hover) {
+        color: var(--paper-danger);
+        background: var(--danger-soft);
+    }
+    & :is(.file-check.checked, .preference input[role="switch"]:checked) { background-color: #407db4; }
+    & :is(.record-meta .receive, .record-state.complete) { color: var(--paper-success); }
+    & :is(.locations-pinned .location-link svg, .ancestor-menu svg, .address-options svg,
+        .remote-pathbar .location-star[aria-pressed="true"], .record-state.waiting, .record-meta .path-issue) {
+        color: var(--paper-warning);
+    }
+    & .window .picked-file-row.is-folder .picked-file-row-icon {
+        color: var(--glyph-folder);
+        background: color-mix(in srgb, var(--glyph-folder) 10%, transparent);
+    }
+    & .window :is(.remote-entry-open strong, .picked-file-row-copy strong) { color: var(--ink); }
+    & .window .remote-file-row.selected { background: var(--paper-action-soft); }
+    & .window .record-line:hover { background-color: var(--row-hover); }
+    & .window :is(.address-options, .ancestor-menu, .date-menu, .add-target-menu) {
+        background-color: var(--surface);
+        color: var(--ink);
+    }
+    & .window .target-config-actions .delete-button { color: var(--paper-danger); background-color: var(--danger-soft); }
+    & .home-mascot { filter: brightness(.82); }
+    & .phone-pair > svg { background: white; color: black; }
+    & :is(.browser-overlay, .target-config-backdrop, .app-dialog-layer) { background: #0d101677; }
+}

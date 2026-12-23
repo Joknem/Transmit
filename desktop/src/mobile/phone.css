@@ -10,7 +10,22 @@ header, .row, .connection, button, .summary { display: flex; align-items: center
 header { margin: 4px 0 24px; }
 header b { font: bold 25px KaiTi, "Kaiti SC", serif; letter-spacing: .12em; }
 header i { font: 12px serif; color: #ad372f; border: 1px solid; padding: 1px 3px; transform: rotate(6deg); }
-header span { margin-left: auto; color: #736c60; font-size: 13px; }
+header span { color: #736c60; font-size: 13px; }
+header span:last-child, .install-button { margin-left: auto; }
+.install-button { min-height: 38px; font-size: 13px; gap: 5px; background: #e5eef6; }
+.install-help { width: min(90vw, 385px); border: 0; border-radius: 20px; padding: 18px; color: #262724; background: #fffefa; }
+.install-help::backdrop { background: #15253675; }
+.install-help .summary { font-size: 16px; }
+.install-help .summary strong { flex: 1; }
+.install-help p { margin: 14px 0 4px; line-height: 1.7; font-size: 14px; }
+.install-help .send { margin: 16px 0 0; }
+@media (max-width: 365px) {
+    header span:not(:last-child) { display: none; }
+}
+@media (display-mode: standalone) {
+    main { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+    .install-button { display: none; }
+}
 .intro {
     position: relative; overflow: hidden; border-radius: 22px;
     background: linear-gradient(115deg,#edf5fd,#daebf7);
@@ -55,3 +70,23 @@ progress { width: 100%; accent-color: #345e88; height: 7px; margin: 0 0 8px; }
 .recent { margin: 19px 0; }
 .recent .row { padding-inline: 0; font-weight: 400; }
 .recent .row strong { font-weight: 450; }
+nav { display: flex; margin-top: 16px; background: #ebe8df; padding: 4px; border-radius: 15px; }
+nav button { flex: 1; color: #655f55; }
+nav button[aria-pressed=true] { background: #fffefa; color: #245783; box-shadow: 0 1px 5px #44351918; }
+nav b { background: #b54a39; border-radius: 12px; font-size: 12px; padding: 1px 7px; color: white; }
+.phone-label { margin: 0 0 12px; }
+.inbox .summary { min-height: 44px; }
+.inbox .summary strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; }
+.inbox input { width: 19px; height: 19px; margin: 0; accent-color: #345e88; }
+.inbox .row { gap: 8px; padding: 9px 5px 9px 14px; }
+.inbox-file { min-width: 0; flex: 1; text-align: left; padding: 0; }
+.inbox-file span { min-width: 0; flex: 1; }
+.inbox-file strong { color: #292c30; }
+.inbox-file small { font-weight: 400; }
+.claim { width: 100%; margin-bottom: 8px; background: #e2f0e8; color: #1f674a; }
+.inbox footer p { color: #345e88; }
+.empty-inbox { display: grid; justify-items: center; gap: 10px; padding: 28px; text-align: center; color: #345e88; }
+.inbox dialog { width: min(92vw,520px); border: none; padding: 14px; border-radius: 18px; background: #fffefa; }
+.inbox dialog::backdrop { background: #19262cc2; }
+.inbox dialog img { width: 100%; max-height: 58vh; object-fit: contain; border-radius: 10px; }
+.inbox dialog p { margin: 10px 0; }

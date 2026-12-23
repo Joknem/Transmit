@@ -8,7 +8,8 @@ import type {
     AuthorizeSshKeyRequest,
     BrowseRemoteDirectoryRequest,
     BrowseRemoteDirectoryResponse,
-    CaptureClipboardImageResponse,
+    RemotePreviewResponse,
+    CaptureClipboardResponse,
     ClearTransferHistoryResponse,
     CreateTargetRequest,
     CreateTargetResponse,
@@ -39,6 +40,7 @@ import type {
     SshIdentityAccessResponse,
     TransferControlRequest,
     TransferControlResponse,
+    HistoryFocus,
     TransferHistoryItem,
     TransferProgressEvent,
     UnlockSshIdentityRequest,
@@ -47,8 +49,25 @@ import type {
     UpdateTargetResponse,
 } from "./ipc.js";
 
+// A persisted Windows notification can arrive before React has mounted.
+let historyListener: ((focus: HistoryFocus) => void) | undefined;
+let pendingHistory: HistoryFocus | undefined;
+ipcRenderer.on("history:show", (_event, focus: HistoryFocus) => {
+    if (historyListener) historyListener(focus);
+    else pendingHistory = focus;
+});
+
 contextBridge.exposeInMainWorld("transmit", {
-    version: "0.6.0",
+    version: ipcRenderer.sendSync("app:version"),
+    inbox: (action: import("./ipc.js").InboxAction) => ipcRenderer.invoke("history:inbox", action),
+    relink: (id: string) => ipcRenderer.invoke("history:relink", id),
+    thumbnail: (id: string) => ipcRenderer.invoke("history:thumbnail", id),
+    onHistoryChanged: (callback: () => void) => {
+        const listener = () => callback();
+        ipcRenderer.on("history:changed", listener);
+        return () => { ipcRenderer.removeListener("history:changed", listener); };
+    },
+    sendPhone: (request: import("./ipc.js").PhoneSendRequest) => ipcRenderer.invoke("cloud:send", request),
     cloud: (action: import("./ipc.js").CloudAction) => ipcRenderer.invoke("cloud:action", action),
     onCloud: (callback: (state: import("./ipc.js").CloudStatus) => void) => {
         const listener = (_event: IpcRendererEvent, value: import("./ipc.js").CloudStatus) => callback(value);
@@ -74,6 +93,9 @@ contextBridge.exposeInMainWorld("transmit", {
     peerRoute: (id: string) => ipcRenderer.invoke("peer:route", id),
     relayFiles: (request: SendFilesRequest) => ipcRenderer.invoke("peer:send", request),
     syncPeer: (key?: string) => ipcRenderer.invoke("peer:sync", key),
+    layoutQuick: (data: import("./ipc.js").QuickLayout) => ipcRenderer.send("window:quick-layout", data),
+    taskProgress: (data: import("./ipc.js").TaskProgress) => ipcRenderer.send("window:progress", data),
+    copyText: (text: string): Promise<boolean> => ipcRenderer.invoke("clipboard:copy-text", text),
     setCompact: (value: boolean) => ipcRenderer.invoke("window:compact", value),
     setQuickShortcut: (value: import("./ipc.js").QuickShortcut) =>
         ipcRenderer.invoke("window:shortcut", value),
@@ -82,10 +104,13 @@ contextBridge.exposeInMainWorld("transmit", {
         ipcRenderer.on("window:request-mode", listener);
         return () => { ipcRenderer.removeListener("window:request-mode", listener); };
     },
-    onShowHistory: (callback: () => void) => {
-        const listener = () => callback();
-        ipcRenderer.on("history:show", listener);
-        return () => { ipcRenderer.removeListener("history:show", listener); };
+    onShowHistory: (callback: (focus: HistoryFocus) => void) => {
+        historyListener = callback;
+        if (pendingHistory) {
+            callback(pendingHistory);
+            pendingHistory = undefined;
+        }
+        return () => { if (historyListener === callback) historyListener = undefined; };
     },
     onPeerIncoming: (callback: (request: DownloadFilesRequest) => void) => {
         const listener = (_event: IpcRendererEvent, request: DownloadFilesRequest) => callback(request);
@@ -101,8 +126,8 @@ contextBridge.exposeInMainWorld("transmit", {
         ipcRenderer.invoke("history:access-download", id, open),
     pickFiles: (request?: PickFilesRequest): Promise<PickedFilePayload[]> =>
         ipcRenderer.invoke("files:pick", request),
-    captureClipboardImage: (): Promise<CaptureClipboardImageResponse> =>
-        ipcRenderer.invoke("clipboard:capture-image"),
+    captureClipboard: (): Promise<CaptureClipboardResponse> =>
+        ipcRenderer.invoke("clipboard:capture"),
     getPathForFile: (file: File) => webUtils.getPathForFile(file),
     inspectDroppedPaths: (
         request: InspectDroppedPathsRequest,
@@ -144,6 +169,10 @@ contextBridge.exposeInMainWorld("transmit", {
         ipcRenderer.invoke("remote:prepare-upload-destination", request),
     sendFiles: (request: SendFilesRequest): Promise<SendFilesResponse> =>
         ipcRenderer.invoke("transfer:send", request),
+    cancelRemotePreview: (): Promise<void> => ipcRenderer.invoke("remote:cancel-preview"),
+    previewRemoteFile: (request: BrowseRemoteDirectoryRequest): Promise<RemotePreviewResponse> =>
+        ipcRenderer.invoke("remote:preview", request),
+
     browseRemoteDirectory: (
         request: BrowseRemoteDirectoryRequest,
     ): Promise<BrowseRemoteDirectoryResponse> =>
@@ -164,6 +193,8 @@ contextBridge.exposeInMainWorld("transmit", {
         request: DownloadFilesRequest,
     ): Promise<DownloadFilesResponse> =>
         ipcRenderer.invoke("transfer:download", request),
+    prioritizeTransfer: (request: TransferControlRequest): Promise<TransferControlResponse> =>
+        ipcRenderer.invoke("transfer:prioritize", request),
     pauseTransfer: (
         request: TransferControlRequest,
     ): Promise<TransferControlResponse> =>

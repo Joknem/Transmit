@@ -1,48 +1,30 @@
-import { ArrowDownLeft, ArrowUpRight, ChevronRight, FolderOpen } from "lucide-react";
-import { relayStatus } from "../transfer-home";
-import type { PeerDeliveryStatus, TransferHistoryItem } from "../../electron/ipc";
-import { formatSize } from "./FilePicker";
+import { useState } from "react";
+import { Check, ChevronRight } from "lucide-react";
+import type { PeerDeliveryStatus } from "../../electron/ipc";
+import { deviceKey, groupHistory, type Entry } from "../history-model";
+import { HistoryRows } from "./HistoryRows";
 
-export function RecentTransfers({ entries, deliveries = [], onHistory, onReveal }: {
-    entries: TransferHistoryItem[];
-    deliveries?: PeerDeliveryStatus[];
+export function RecentTransfers({ entries, deliveries, recipient, onHistory, onRelink, onReveal }: {
+    entries: Entry[];
+    deliveries: PeerDeliveryStatus[];
+    recipient?: { id: string; name: string } | null;
     onHistory: () => void;
-    onReveal: (entry: TransferHistoryItem) => void;
+    onRelink: (entry: Entry) => void;
+    onReveal: (entry: Entry, open?: boolean) => void;
 }) {
+    const [only, setOnly] = useState(false);
     if (!entries.length) return null;
-    return (
-        <section className="recent">
-            <header className="line-heading">
-                <h2>最近传输</h2>
-                <button type="button" onClick={onHistory}>查看全部 <ChevronRight size={14} /></button>
-            </header>
-            <div className="recent-list">
-                {entries.slice(0, 3).map((entry) => {
-                    const received = entry.direction === "receive";
-                    const reveal = !entry.missing && received && entry.status === "complete" && entry.destination;
-                    const Arrow = received ? ArrowDownLeft : ArrowUpRight;
-                    return (
-                        <button key={entry.id} type="button" className="recent-row"
-                            title={entry.fileName + (reveal ? " · 打开所在文件夹" : " · 查看历史")}
-                            onClick={() => reveal ? onReveal(entry) : onHistory()}>
-                            <Arrow className={entry.direction} size={26} />
-                            <strong>{entry.fileName}</strong>
-                            <span>{received ? "来自" : "发至"} {entry.targetName}</span>
-                            <span>{formatSize(entry.totalBytes)}</span>
-                            <time dateTime={entry.finishedAt}>
-                                {new Date(entry.finishedAt).toLocaleString("zh-CN", {
-                                    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-                                })}
-                            </time>
-                            <span className={entry.missing ? "missing" : reveal ? "reveal" : entry.status}>
-                                {entry.missing ? "无法定位" : reveal ? <><FolderOpen size={14} /> 定位</> :
-                                    entry.status === "complete" ? relayStatus(entry, deliveries) ?? "已完成" :
-                                    entry.status === "failed" ? "失败" : "已取消"}
-                            </span>
-                        </button>
-                    );
-                })}
-            </div>
-        </section>
-    );
+    const visible = only && recipient ? entries.filter(item => deviceKey(item) === recipient.id) : entries;
+    const groups = groupHistory(visible, deliveries).slice(0, 3);
+    return <section className="recent">
+        <header className="line-heading">
+            <h2>最近传输</h2>
+            {recipient && <button className="filter-device" type="button" aria-pressed={only}
+                onClick={() => setOnly(!only)}>{only && <Check size={13} />}<span>仅看 {recipient.name}</span></button>}
+            <button type="button" onClick={onHistory}>查看全部 <ChevronRight size={14} /></button>
+        </header>
+        {groups.map(items => <HistoryRows key={items[0].id} items={items} compact deliveries={deliveries}
+            onReveal={onReveal} onRelink={onRelink} />)}
+        {!groups.length && <p className="record-empty">暂无相关记录</p>}
+    </section>;
 }

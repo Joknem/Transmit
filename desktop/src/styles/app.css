@@ -289,43 +289,6 @@ button {
     font-weight: 760;
 }
 
-.history-filters {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px;
-    border-radius: 12px;
-    background: rgba(241, 245, 249, 0.78);
-    align-self: flex-start;
-}
-
-.history-filters button {
-    height: 30px;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    border: 0;
-    border-radius: 9px;
-    padding: 0 11px;
-    color: #64748b;
-    background: transparent;
-    cursor: pointer;
-    font-size: 12px;
-    font-weight: 680;
-}
-
-.history-filters button:hover,
-.history-filters button.active {
-    color: #1d4ed8;
-    background: #ffffff;
-    box-shadow: 0 2px 7px rgba(51, 65, 85, 0.08);
-}
-
-.history-filters button span {
-    color: #94a3b8;
-    font-size: 10px;
-}
-
 .history-empty.compact {
     min-height: 180px;
 }
@@ -2210,23 +2173,6 @@ h2 {
     background: rgba(71, 85, 105, 0.56);
 }
 
-.target-config-notice {
-    margin: -6px 0 0;
-    border: 1px solid rgba(165, 180, 252, 0.56);
-    border-radius: 14px;
-    padding: 10px 12px;
-    color: #4338ca;
-    background: rgba(238, 242, 255, 0.66);
-    font-size: 12px;
-    line-height: 1.6;
-}
-
-.target-origin-note {
-    margin: -7px 0 0;
-    color: #94a3b8;
-    font-size: 11px;
-}
-
 .config-field {
     display: grid;
     gap: 7px;
@@ -2238,23 +2184,13 @@ h2 {
     gap: 12px;
 }
 
-.config-field-row.host-row {
-    grid-template-columns: minmax(0, 1fr) 112px;
-}
-
-.config-field.compact-field {
-    grid-template-columns: 96px minmax(0, 1fr);
-    align-items: center;
-}
-
 .config-field span {
     color: #38506f;
     font-size: 13px;
     font-weight: 740;
 }
 
-.config-field input,
-.config-field select {
+.config-field input {
     width: 100%;
     min-width: 0;
     height: 42px;
@@ -2271,8 +2207,7 @@ h2 {
         0 8px 18px rgba(66, 93, 135, 0.06);
 }
 
-.config-field input:focus,
-.config-field select:focus {
+.config-field input:focus {
     border-color: rgba(96, 165, 250, 0.9);
     background: rgba(255, 255, 255, 0.78);
     box-shadow:
@@ -3462,15 +3397,6 @@ h1 {
     min-width: 0;
 }
 
-.app-dialog-kicker {
-    display: block;
-    margin-bottom: 5px;
-    color: #94a3b8;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-}
-
 .app-dialog h2 {
     font-size: 18px;
     font-weight: 700;
@@ -3671,10 +3597,6 @@ h1 {
 
     .queue-summary {
         gap: 10px;
-    }
-
-    .download-conflict-hint {
-        display: none;
     }
 
     .target-config-layer {
