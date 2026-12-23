@@ -466,15 +466,17 @@ ipcMain.handle("targets:ssh-candidates", async () => {
 function checkTcpConnection(host: string, port = 22, timeoutMs = 1200) {
     return new Promise<boolean>((resolve) => {
         const socket = net.createConnection({ host, port });
+        let settled = false;
         const finish = (online: boolean) => {
-            socket.removeAllListeners();
+            if (settled) return;
+            settled = true;
             socket.destroy();
             resolve(online);
         };
         socket.setTimeout(timeoutMs);
         socket.once("connect", () => finish(true));
         socket.once("timeout", () => finish(false));
-        socket.once("error", () => finish(false));
+        socket.on("error", () => finish(false));
     });
 }
 

@@ -5,6 +5,7 @@ import ssh2 from "ssh2";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     authorizeSshKey,
+    fingerprintHostKey,
     getSshIdentityStatus,
     loadSshIdentityForConnection,
     resolveSshIdentityPathForPreflight,
@@ -48,6 +49,55 @@ afterEach(async () => {
     vi.restoreAllMocks();
     clearSshSessionCredentials();
     await fs.rm(temporaryDirectory, { force: true, recursive: true });
+});
+
+describe("SSH connection errors", () => {
+    const reset = () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+
+    it("keeps the untrusted fingerprint when Windows resets the rejected handshake", async () => {
+        const hostKey = Buffer.from("test host key");
+        let client!: ssh2.Client;
+        let accepted: boolean | undefined;
+        vi.spyOn(ssh2.Client.prototype, "connect").mockImplementation(function (this: ssh2.Client, config) {
+            client = this;
+            accepted = (config.hostVerifier as (key: Buffer) => boolean)(hostKey);
+            this.emit("error", new Error("Host denied (verification failed)"));
+            return this;
+        });
+
+        const result = await testSshAuthentication({ host: "test.invalid" });
+        expect(accepted).toBe(false);
+        expect(result).toMatchObject({
+            ok: false,
+            status: "host-untrusted",
+            hostKeyFingerprint: fingerprintHostKey(hostKey),
+        });
+        expect(() => client.emit("error", reset())).not.toThrow();
+        client.emit("close");
+    });
+
+    it("reports a reset before receiving any fingerprint as a connection error", async () => {
+        vi.spyOn(ssh2.Client.prototype, "connect").mockImplementation(function (this: ssh2.Client) {
+            this.emit("error", reset());
+            return this;
+        });
+        const result = await testSshAuthentication({ host: "test.invalid" });
+        expect(result).toMatchObject({ ok: false, status: "error", message: expect.stringContaining("连接被重置") });
+        expect(result.hostKeyFingerprint).toBeUndefined();
+    });
+
+    it("does not ask for an account password after a network reset with a known host", async () => {
+        const keys = utils.generateKeyPairSync("ed25519");
+        await writeIdentity(keys.private, keys.public);
+        vi.spyOn(ssh2.Client.prototype, "connect").mockImplementation(function (this: ssh2.Client) {
+            this.emit("error", reset());
+            return this;
+        });
+        const request = { host: "test.invalid", identityFile, hostKeyFingerprint: "SHA256:test-only" };
+        const networkError = { ok: false, status: "error", message: expect.stringContaining("连接被重置") };
+        expect(await testSshAuthentication(request)).toMatchObject(networkError);
+        expect(await authorizeSshKey({ ...request, password: "test-only" })).toMatchObject(networkError);
+    });
 });
 
 describe("encrypted SSH identities", () => {

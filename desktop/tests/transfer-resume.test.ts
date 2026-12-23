@@ -1785,6 +1785,18 @@ describe("transfer resume", () => {
         );
     });
 
+    it("handles a second socket error after a failed SFTP connection", async () => {
+        remoteState.connectErrorMessage = "All configured authentication methods failed";
+        const result = await prepareRemoteUploadDestination({
+            host: "127.0.0.1", destination: "~/inbox",
+        });
+        expect(result.ok).toBe(false);
+        expect(remoteState.clients.length).toBeGreaterThan(0);
+        for (const client of remoteState.clients) {
+            expect(() => client.emit("error", new Error("read ECONNRESET"))).not.toThrow();
+        }
+    });
+
     it("interrupts the whole batch when its shared SSH connection closes", async () => {
         remoteState.writeDelayMs = 100;
         const files = await Promise.all(
@@ -1820,6 +1832,8 @@ describe("transfer resume", () => {
                 }
                 if (running.size === 2 && !connectionClosed) {
                     connectionClosed = true;
+                    remoteState.clients[0]?.emit("error", new Error("Connection lost"));
+                    remoteState.clients[0]?.emit("error", new Error("read ECONNRESET"));
                     remoteState.clients[0]?.emit("close");
                 }
             },

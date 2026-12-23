@@ -434,7 +434,11 @@ function connectSsh(config: ConnectConfig, batch: TransferBatch) {
             ready = true;
             resolve(client);
         });
-        client.once("error", reject);
+        // ssh2 may emit both a protocol error and a later socket reset.
+        // After ready, close handles interruption of the whole batch.
+        client.on("error", (error) => {
+            if (!ready) reject(error);
+        });
         client.once("close", () => {
             if (ready) {
                 interruptBatchTransfers(batch);

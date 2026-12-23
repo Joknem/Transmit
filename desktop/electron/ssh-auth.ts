@@ -469,7 +469,10 @@ function connectOnce(config: ConnectConfig, remotePassword?: string) {
                 resolve(client);
             }
         });
-        client.once("error", fail);
+        // A rejected host key can produce a handshake error followed by a
+        // socket reset. Keep listening for this client's lifetime. Only the
+        // first failure settles the attempt.
+        client.on("error", fail);
         client.once("close", () => fail(new Error("SSH 连接已关闭")));
 
         try {
@@ -560,7 +563,14 @@ function passphraseRequiredResponse(
     };
 }
 
+function isConnectionReset(error: unknown) {
+    return error instanceof Error && "code" in error && error.code === "ECONNRESET";
+}
+
 function getConnectionMessage(error: unknown) {
+    if (isConnectionReset(error)) {
+        return "SSH 连接被重置，请检查网络和远端 SSH 服务后重试";
+    }
     const message = error instanceof Error ? error.message : "SSH 连接失败";
     if (message.includes("All configured authentication methods failed")) {
         return "远端尚未授权当前密钥";
@@ -595,8 +605,11 @@ export async function testSshAuthentication(
         try {
             const client = await connectOnce(probeConfig);
             client.end();
-        } catch {
-            // Rejection is expected because an untrusted host key is not accepted.
+        } catch (error) {
+            // Only a rejection after observing the key is an expected probe result.
+            if (!observedFingerprint && isConnectionReset(error)) {
+                return { ok: false, status: "error", message: getConnectionMessage(error) };
+            }
         }
         return observedFingerprint
             ? {
@@ -653,6 +666,9 @@ export async function testSshAuthentication(
                     hostKeyFingerprint: observedFingerprint,
                     message: "主机指纹已变化，为保护密码已停止连接",
                 };
+            }
+            if (isConnectionReset(error)) {
+                return { ok: false, status: "error", message: getConnectionMessage(error) };
             }
         }
     }
@@ -871,6 +887,9 @@ export async function authorizeSshKey(
                 hostKeyFingerprint: observedFingerprint,
                 message: "主机指纹已变化，未发送密码",
             };
+        }
+        if (isConnectionReset(error)) {
+            return { ok: false, status: "error", message: getConnectionMessage(error) };
         }
         if (error instanceof SshPassphraseRequiredError) {
             return passphraseRequiredResponse(
