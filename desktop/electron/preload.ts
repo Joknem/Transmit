@@ -59,6 +59,12 @@ ipcRenderer.on("history:show", (_event, focus: HistoryFocus) => {
 
 contextBridge.exposeInMainWorld("transmit", {
     version: ipcRenderer.sendSync("app:version"),
+    updateApp: (action: import("./ipc.js").UpdateAction) => ipcRenderer.invoke("updates:action", action),
+    onUpdateState: (callback: (state: import("./ipc.js").UpdateState) => void) => {
+        const listener = (_event: IpcRendererEvent, state: import("./ipc.js").UpdateState) => callback(state);
+        ipcRenderer.on("updates:state", listener);
+        return () => { ipcRenderer.removeListener("updates:state", listener); };
+    },
     inbox: (action: import("./ipc.js").InboxAction) => ipcRenderer.invoke("history:inbox", action),
     relink: (id: string) => ipcRenderer.invoke("history:relink", id),
     thumbnail: (id: string) => ipcRenderer.invoke("history:thumbnail", id),

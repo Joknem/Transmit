@@ -9,8 +9,9 @@ const items = [
 
 export type AppSection = typeof items[number]["id"];
 
-export function TopNav({ active, onSelect }: {
+export function TopNav({ active, onSelect, updateDot }: {
     active: AppSection;
+    updateDot?: boolean;
     onSelect: (section: AppSection) => void;
 }) {
     return (
@@ -19,6 +20,7 @@ export function TopNav({ active, onSelect }: {
                 <button key={id} type="button" onClick={() => onSelect(id)}
                     aria-current={id === active ? "page" : undefined}>
                     <Icon size={16} />{label}
+                    {id === "settings" && updateDot && <i className="update-dot" role="img" aria-label="有可用更新" />}
                 </button>
             ))}
         </nav>

@@ -99,6 +99,19 @@ $folders = @(
     [Environment]::GetFolderPath('Programs')
 ) | Select-Object -Unique
 $shell = New-Object -ComObject WScript.Shell
+# Keep the stable NSIS launchers when the app is installed.
+$installed = $false
+$startLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Transmit.lnk'
+if (Test-Path -LiteralPath $startLink -PathType Leaf) {
+    $installedExe = $shell.CreateShortcut($startLink).TargetPath
+    if ($installedExe -and (Test-Path -LiteralPath $installedExe -PathType Leaf) -and
+        (Split-Path -Leaf $installedExe) -eq 'Transmit.exe' -and
+        [Diagnostics.FileVersionInfo]::GetVersionInfo($installedExe).ProductName -eq 'Transmit' -and
+        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $installedExe) 'Uninstall Transmit.exe') -PathType Leaf)) {
+        $installed = $true
+        Write-Output "Keeping installed shortcuts: $installedExe"
+    }
+}
 $linkPaths = @()
 $currentTargets = @((Join-Path $output "Transmit $version.exe"), (Join-Path $unpacked 'Transmit.exe'))
 $oldTargets = $obsolete + @($oldBundles | ForEach-Object { Join-Path $_ 'Transmit.exe' })
@@ -107,10 +120,14 @@ $oldLinks = @()
 foreach ($folder in $folders) {
     if (!$folder -or !(Test-Path -LiteralPath $folder -PathType Container)) { throw "Shortcut folder unavailable: $folder" }
     $linkPath = Join-Path $folder "Transmit $version.lnk"
-    $linkPaths += $linkPath
+    if (!$installed) { $linkPaths += $linkPath }
     foreach ($file in Get-ChildItem -LiteralPath $folder -Filter 'Transmit*.lnk' -File -Force) {
         $link = $shell.CreateShortcut($file.FullName)
         if ($file.FullName -eq $linkPath) {
+            if ($installed) {
+                if ($link.TargetPath -in $currentTargets) { $oldLinks += $file.FullName }
+                continue
+            }
             if ($link.TargetPath -notin $currentTargets -and $link.TargetPath -notin $oldTargets) {
                 throw "Shortcut already in use: $linkPath"
             }

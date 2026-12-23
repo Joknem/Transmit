@@ -27,6 +27,7 @@ import { PeerInbox, usePeerInbox } from "./components/PeerInbox";
 import { RecentTransfers } from "./components/RecentTransfers";
 import { DirectInbox, useDirectInbox } from "./components/DirectInbox";
 import { ShortcutSetting } from "./components/ShortcutSetting";
+import { SoftwareUpdate, useSoftwareUpdate } from "./components/SoftwareUpdate";
 import { normalizeShortcut } from "../electron/shortcut";
 import { TopNav, type AppSection } from "./components/TopNav";
 import { recipientStatus, selectRecipient, transferShortcut } from "./transfer-home";
@@ -270,6 +271,8 @@ function upsertTransfer(
 }
 
 function App() {
+    const update = useSoftwareUpdate();
+    const updateDot = update?.phase === "available" || update?.phase === "ready";
     const [appearance, setAppearance] = useAppearance();
     const [fullSection, setActiveSection] = useState<AppSection>("send");
     const [receipt, setReceipt] = useState({ id: "", serial: 0 });
@@ -1851,9 +1854,12 @@ function App() {
                         </span>
                     </div>
                     <div className="title-actions no-drag">
-                        {!compact && <TopNav active={activeSection} onSelect={(section) => {
+                        {!compact && <TopNav active={activeSection} updateDot={updateDot} onSelect={(section) => {
                             setShowAddTargetMenu(false);
                             setActiveSection(section);
+                            if (section === "settings" && updateDot) {
+                                requestAnimationFrame(() => document.querySelector(".software-update")?.scrollIntoView({ block: "nearest" }));
+                            }
                         }} />}
                         {window.transmit && (
                             <button className="mode-switch" type="button"
@@ -2005,6 +2011,8 @@ function App() {
                                             </div>
                                         </div>
                                     </div>
+                                    {update && update.platform !== "unsupported" &&
+                                        <SoftwareUpdate state={update} hasSelection={pickedFiles.length > 0 || busy} />}
                                     {window.transmit && (
                                         <footer className="settings-footer">
                                             关闭窗口后，传输和收件会在后台继续。

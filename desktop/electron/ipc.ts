@@ -508,3 +508,15 @@ export function canOpenDownload(file: string) {
 
 export type QuickLayout = { rows: number; extra: number; modal: boolean };
 export type TaskProgress = { value: number; mode: "none" | "normal" | "paused" | "error" | "indeterminate" };
+export type UpdateAction = "status" | "check" | "download" | "install" | "skip" | "enable" | "disable";
+export type UpdateState = {
+    current: string;
+    platform: "windows" | "mac" | "unsupported";
+    automatic: boolean;
+    phase: "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "installing" | "error";
+    version?: string;
+    notes?: string;
+    bytes?: number;
+    percent?: number;
+    message?: string;
+};

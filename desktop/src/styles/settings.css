@@ -157,3 +157,23 @@
 .settings-group .preference { gap: 10px; }
 .settings-group .preference input[role="switch"]:enabled:hover { box-shadow: var(--focus-halo); }
 .settings-group.manage-list button:focus-visible { outline-offset: -3px; }
+
+.top-nav button:has(.update-dot) { position: relative; }
+.update-dot {
+    position: absolute;
+    right: 5px;
+    top: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--vermilion);
+}
+.software-update { scroll-margin-block: 16px; }
+.software-update .setting-copy strong span { color: var(--ink-faint); font-size: 12px; margin-left: 5px; }
+.software-update .update-auto { min-height: 48px; padding: 10px 18px 10px 64px; font-size: 13px; }
+.software-update .update-check { color: var(--paper-action); min-width: 110px; }
+.software-update .update-skip { border: 0; box-shadow: none; color: var(--ink-faint); background: transparent; }
+.software-update progress { width: calc(100% - 82px); height: 5px; border: 0; margin: 0 18px 12px 64px; accent-color: var(--paper-action); }
+.software-update .update-details { padding: 12px 18px 12px 64px; font-size: 13px; color: var(--ink-muted); }
+.software-update summary { color: var(--paper-action); cursor: pointer; }
+.software-update p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; margin: 9px 0 0; }

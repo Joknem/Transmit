@@ -51,6 +51,8 @@ declare global {
     interface Window {
         transmit?: {
             version: string;
+            updateApp: (action: import("../electron/ipc").UpdateAction) => Promise<import("../electron/ipc").UpdateState>;
+            onUpdateState: (callback: (state: import("../electron/ipc").UpdateState) => void) => () => void;
             inbox: (action: import("../electron/ipc").InboxAction) => Promise<import("../electron/ipc").InboxReport>;
             thumbnail: (id: string) => Promise<string | undefined>;
             relink: (id: string) => Promise<boolean | null>;

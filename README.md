@@ -6,13 +6,27 @@ Transmit 是一个基于 Electron + React + TypeScript 的个人 SSH/SFTP 文件
 
 ## 产品定位
 
-- 这是个人自用工具，不以公开发布、账号体系或多人协作为当前目标。
-- 桌面端支持 Windows 与 macOS，手机网页可通过移动流量双向收发文件，也可通过局域网上传文件；项目提供两端的本地打包配置，但不建设公开发布流程。
+- 这是个人自用工具，桌面正式版通过 GitHub Releases 分发。
+- 桌面端支持 Windows 与 macOS，手机网页可通过移动流量双向收发文件，也可通过局域网上传文件。
 - Android 客户端支持微信「用其他应用打开」、系统分享和云端双向传输。各端独立绑定，配置和历史不会跨端同步。
 
 ## 当前版本
 
-当前桌面基线为 `0.9.3`。Windows 提供安装版和便携版，macOS 在本机生成 DMG/ZIP。构建产物仅供个人设备使用。
+当前桌面基线为 `0.10.0`。下载 [最新桌面版](https://github.com/Joknem/Transmit/releases/latest)。
+
+## 0.10.0 软件更新
+
+- **首次安装**　0.9.x 及更早版本需手动升级一次。先结束传输并从托盘或设置中退出旧版。Windows x64 选择 Setup 安装包，今后用固定的 Transmit 快捷方式启动。Mac 根据芯片选择 arm64 或 x64 的 DMG，将应用拖入「应用程序」。同一系统账户的配置和历史保留在原位置。
+- **检查更新**　启动后和每隔 12 小时检查正式版。设置页可查看更新内容、下载进度、跳过此版或关闭自动检查。手动检查可重新发现跳过的版本。检查更新不上传设备配置、密钥或传输记录。
+- **安装**　Windows 下载后点击「重启并更新」，传输进行中或清单仍有待发送文件时请稍后重试。Mac 验证后打开 DMG，退出旧版并手动替换。未使用 Apple Developer ID 签名、公证或 Windows Authenticode 签名，系统可能要求确认或阻止打开。
+- **校验**　桌面端内置发布公钥，验证正式版清单的 Ed25519 签名和安装包的 SHA-512。连接失败、版本回退、签名错误或文件损坏时不会启动安装。首次安装请从上面的官方仓库下载。
+
+### 发布维护
+
+1. 在 `desktop` 执行 `npm version 0.10.1 --no-git-tag-version`（替换成目标版本），同步 `release-notes.md` 首行版本和正文。运行 `npm run verify`。
+2. 提交并推送到 main 后，推送对应正式标签，如 `git tag v0.10.1`、`git push origin v0.10.1`。普通提交不会发布。手动运行 Desktop release 工作流时选择 main 可试构建。
+3. GitHub Actions 分别构建 Windows x64、macOS arm64 和 macOS x64。全部成功后，发布任务用仓库 Actions Secret `TRANSMIT_UPDATE_SIGNING_KEY` 签名，上传三个安装包和 `transmit-update.json`，最后将草稿转为正式版。不要改动已发布标签或覆盖正式版附件。
+4. 签名私钥不进入仓库或客户端。保护发布权限和工作流，不要直接替换签名密钥，已有客户端仅信任内置公钥。Android 和中转服务独立部署。
 
 ## 0.9.3 SSH 连接重置处理
 
@@ -207,7 +221,7 @@ npm run dist:mac
 
 打包产物位于 `desktop/out/`。个人自用包默认不签名，因此 Windows 或 macOS 可能显示系统安全提示。
 
-Windows 打包默认输出到 `desktop/out/<版本号>/`。每次在 Windows 上运行 `npm run dist:win` 后，桌面和当前用户的开始菜单（`shell:programs`）都会更新 `Transmit <版本号>` 快捷方式，指向本次生成的便携版。`npm run pack:win` 只生成解包应用，两处快捷方式会指向对应的 `win-unpacked/Transmit.exe`。脚本先验证新程序和两处快捷方式，再清理指向本项目旧版本的快捷方式，以及项目输出目录中的旧版便携版、安装程序和可识别的解包目录。正在运行的旧版本目录会保留到退出后再次打包。其他位置的安装程序、源码包和应用数据保持不变。重新打包同一版本前请先退出该版本，避免文件被占用。
+Windows 打包默认输出到 `desktop/out/<版本号>/`。已安装 NSIS 版时保留固定快捷方式。未安装时，桌面和当前用户的开始菜单（`shell:programs`）会更新 `Transmit <版本号>` 快捷方式，指向便携版或解包应用。脚本只清理项目输出目录中识别出的旧版程序及关联快捷方式，仍在运行的版本留到下次打包时清理。
 
 Windows 产物中，`Transmit Setup <version>.exe` 是安装版，`Transmit <version>.exe` 是便携版。macOS 的 DMG 用于常规拖拽安装，ZIP 便于直接解压或留存。
 

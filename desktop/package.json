@@ -1,7 +1,7 @@
 {
   "name": "transmit-desktop",
   "productName": "Transmit",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "A personal cross-platform SSH file transfer app.",
   "author": "joknem",
   "private": true,
@@ -24,6 +24,7 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
+    "electron-updater": "6.8.11",
     "lucide-react": "^1.17.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
@@ -65,6 +66,9 @@
       "package.json"
     ],
     "win": {
+      "extraResources": [
+        { "from": "resources/app-update.yml", "to": "app-update.yml" }
+      ],
       "target": [
         {
           "target": "nsis",

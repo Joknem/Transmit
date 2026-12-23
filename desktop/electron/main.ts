@@ -12,6 +12,7 @@ import {
 import { accessDownload, isPathStrictlyWithin } from "./download-access.js";
 import { collectPhoneNotices, receiptActivation, receiptToast, receiveNotice, type ReceiveTarget } from "./receive-notice.js";
 import { attachQuickWindow, restoreWindow } from "./quick-window.js";
+import { registerUpdates } from "./desktop-update.js";
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1670,12 +1671,11 @@ function registerWindowsReceipts() {
         const target = receiptActivation(details.arguments);
         if (details.type === "click" && target) void openReceipt(target);
     });
-    // Portable builds start from a temporary EXE. Keep the shortcut on the
-    // persistent launcher and only update one that belongs to this build.
+    // NSIS owns a stable shortcut. A portable build uses its versioned launcher.
     if (!app.isPackaged) return;
     const launcher = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
     const link = path.join(app.getPath("appData"), "Microsoft", "Windows", "Start Menu", "Programs",
-        "Transmit " + app.getVersion() + ".lnk");
+        process.env.PORTABLE_EXECUTABLE_FILE ? "Transmit " + app.getVersion() + ".lnk" : "Transmit.lnk");
     try {
         const shortcut = shell.readShortcutLink(link);
         if (normalizePathForComparison(shortcut.target) !== normalizePathForComparison(launcher)) return;
@@ -3010,6 +3010,13 @@ if (!hasSingleInstanceLock) {
                 );
             }
         }
+        registerUpdates(
+            () => isPreparingToExit || !!closeConfirmationPromise || hasActiveTransfers(),
+            async () => {
+                await prepareForExit();
+                allowExitWithActiveTransfers = true;
+            },
+        );
         createWindow();
         if (process.platform === "win32") registerWindowsReceipts();
 
