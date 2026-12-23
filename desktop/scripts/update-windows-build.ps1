@@ -54,7 +54,17 @@ $directories = @($root) + @(Get-ChildItem -LiteralPath $root -Directory | Where-
 } | Select-Object -ExpandProperty FullName)
 $obsolete = @()
 $oldBundles = @()
+$running = @(Get-Process -Name 'Transmit*' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path } | Select-Object -ExpandProperty Path)
 foreach ($directory in $directories) {
+    # A portable launcher remains open even when the app is in the tray.
+    # Keep its entire version together until a later build can clean it up.
+    if ($directory -ne $root -and ($running | Where-Object {
+        $_.StartsWith($directory + '\', [StringComparison]::OrdinalIgnoreCase)
+    })) {
+        Write-Output "Keeping running version: $directory"
+        continue
+    }
     foreach ($file in Get-ChildItem -LiteralPath $directory -File -Filter 'Transmit*.exe') {
         if ($file.Name -notmatch '^Transmit (?:Setup )?(\d+\.\d+\.\d+)\.exe$') { continue }
         $namedVersion = [version]$Matches[1]

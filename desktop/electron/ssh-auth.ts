@@ -23,6 +23,10 @@ import {
     setSshSessionPassphrase,
     SshSessionCredentialsSealedError,
 } from "./ssh-session-credentials.js";
+import {
+    installWindowsAdminKey,
+    usesWindowsAdminKeys,
+} from "./windows-ssh-keys.js";
 
 export {
     beginSshCredentialShutdown,
@@ -745,11 +749,11 @@ function writeAuthorizedKeys(
     });
 }
 
-async function installPublicKey(
+async function installUserKey(
     sftp: SFTPWrapper,
+    remoteHome: string,
     publicKeyLine: string,
 ) {
-    const remoteHome = await getRemoteHome(sftp);
     const sshDirectory = path.posix.join(remoteHome, ".ssh");
     const authorizedKeysPath = path.posix.join(
         sshDirectory,
@@ -786,6 +790,7 @@ async function installPublicKey(
 
 export async function authorizeSshKey(
     request: AuthorizeSshKeyRequest,
+    confirmAdminKey?: (identity: SshIdentitySummary) => Promise<boolean>,
 ): Promise<SshAuthenticationResponse> {
     const password = request.password;
     const expectedFingerprint = request.hostKeyFingerprint?.trim();
@@ -816,7 +821,20 @@ export async function authorizeSshKey(
         };
         client = await connectOnce(config, password);
         const sftp = await openSftp(client);
-        await installPublicKey(sftp, identity.publicKeyLine);
+        const home = await getRemoteHome(sftp);
+        const shared = await usesWindowsAdminKeys(client, home);
+        if (shared) {
+            if (!(await confirmAdminKey?.(identity.summary))) {
+                return {
+                    ok: false,
+                    status: "authentication-failed",
+                    message: "已取消 Windows 管理员授权，未写入公钥",
+                };
+            }
+            await installWindowsAdminKey(client, identity.publicKeyLine);
+        } else {
+            await installUserKey(sftp, home, identity.publicKeyLine);
+        }
         client.end();
         client = undefined;
 
@@ -829,6 +847,12 @@ export async function authorizeSshKey(
             identityFile: identity.summary.identityFile,
             hostKeyFingerprint: expectedFingerprint,
         });
+        if (shared && verification.status === "authentication-failed") {
+            return {
+                ...verification,
+                message: `管理员公钥已写入，但复验失败。请检查远端 OpenSSH 配置及文件权限。\n${verification.message}`,
+            };
+        }
         return verification.ok
             ? {
                   ...verification,

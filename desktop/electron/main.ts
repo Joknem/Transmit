@@ -969,7 +969,7 @@ ipcMain.handle(
 ipcMain.handle(
     "ssh-auth:authorize",
     async (
-        _event,
+        event,
         request: unknown,
     ): Promise<SshAuthenticationResponse> => {
         if (isPreparingToExit) {
@@ -991,7 +991,27 @@ ipcMain.handle(
                     message: "应用正在退出",
                 });
             }
-            return authorizeSshKey(validation.value);
+            const owner = BrowserWindow.fromWebContents(event.sender);
+            const { host, port = 22, username } = validation.value;
+            return authorizeSshKey(validation.value, async (identity) => {
+                if (!owner || owner.isDestroyed() || isPreparingToExit) return false;
+                const { response } = await dialog.showMessageBox(owner, {
+                    type: "warning",
+                    title: "Windows 管理员公钥授权",
+                    message: "允许这把密钥用于远端的管理员账户吗？",
+                    detail: [
+                        `目标：${username || os.userInfo().username}@${host}:${port}`,
+                        `本机公钥：${identity.fingerprint}`,
+                        "",
+                        "远端使用共享文件 administrators_authorized_keys。授权后，这把密钥可能用于登录该电脑的其他管理员账户。",
+                    ].join("\n"),
+                    buttons: ["取消", "授权管理员公钥"],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                });
+                return response === 1 && !owner.isDestroyed() && !isPreparingToExit;
+            });
         });
     },
 );
