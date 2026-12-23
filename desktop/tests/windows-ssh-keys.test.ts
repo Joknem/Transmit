@@ -148,7 +148,9 @@ it.skipIf(process.platform !== "win32")("uses the effective group, preserves exi
     const config = path.join(dir, "sshd_config");
     const file = path.join(dir, "administrators_authorized_keys");
     await fs.mkdir(dir);
-    const sid = spawnSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+    // Git Bash also ships a whoami.exe, without the Windows SID options.
+    const whoami = path.join(process.env.SystemRoot!, "System32", "whoami.exe");
+    const sid = spawnSync(whoami, ["/user", "/fo", "csv", "/nh"], {
         encoding: "utf8", windowsHide: true,
     }).stdout.match(/S-1-[\d-]+/)![0];
     let group = "S-1-5-32-544";

@@ -12,7 +12,8 @@ const state = vi.hoisted(() => ({ data: "" }));
 vi.mock("electron", () => ({ app: { getPath: () => state.data } }));
 let root: string, inbox: string, pics: string, file: string;
 beforeEach(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), "transmit-scan-"));
+    // Windows CI may expose TEMP as a short (8.3) path. Use the canonical test root.
+    root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "transmit-scan-"));
     state.data = path.join(root, "app");
     inbox = path.join(root, "Inbox");
     pics = path.join(inbox, "pics");

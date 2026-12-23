@@ -60,7 +60,8 @@ jobs:
               ;;
             darwin-*)
               arch=$(node -p process.arch)
-              npx --no-install electron-builder --mac dmg "--$arch" --publish never
+              npx --no-install electron-builder --mac dmg "--$arch" --config.mac.identity=- --publish never
+              codesign --verify --deep --strict out/"$VERSION"/mac*/Transmit.app
               cp out/"$VERSION"/*.dmg "packages/Transmit-$VERSION-$arch.dmg"
               ;;
           esac
